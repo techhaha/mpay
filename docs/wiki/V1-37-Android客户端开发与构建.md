@@ -51,7 +51,7 @@ clients/android/
 | 项目 | 当前固定值 |
 | --- | --- |
 | applicationId | cn.mpay.listener |
-| versionName / versionCode | 1.0.0 / 7 |
+| versionName / versionCode | 1.0.1 / 8 |
 | minSdk | 26（Android 8.0） |
 | compileSdk / targetSdk | 35 |
 | Build Tools | 35.0.0 |
@@ -65,6 +65,34 @@ clients/android/
 SDK 编译版本不等于最低安装系统版本。
 
 正式版包含删除菜单 8dp 间距、内置规则 revision=2 和页面说明精简；原发布签名保持。
+
+### 1.0.1 心跳与发送调度
+
+- `ForwardCoordinator` 保留收款接收、冻结请求和重试；`HeartbeatReporter` 只管理心跳任务、系统恢复信号及最新结果，不接管订单。
+- 心跳任务有唯一 Job，重复启动不重复注册。单次发送/结果保存分别隔离异常；Flow 数据源异常后等待 5 秒重新订阅，不依赖全局异常处理重启任务。
+- 普通周期从本轮起点计约 60 秒，使用 elapsedRealtime 测量间隔、延后和耗时。每轮最多两个通道并发，不补跑错过的轮次。
+- 前台恢复、解锁、屏幕唤醒、退出 Doze 和默认网络恢复触发合并到单个待处理信号，普通补报最小间隔 5 秒。网络可用即允许补报，互联网验证只是另一个恢复信号，不限制局域网地址。
+- 广播/网络回调只注册一份，跟随进程存活；心跳关闭时不发请求。请求配置只投影 ID、URL、密钥、包名和成功正文，诊断字段更新不会重新触发发送。
+- 心跳发送持有至多 15 秒 PARTIAL_WAKE_LOCK，并在完成/取消时释放。没有 AlarmManager、每分钟 WorkManager 或第二套保活服务；这只保护已经开始的处理，不保证深度休眠时准点执行。系统强行停止仍需用户重新打开。
+- 收款的四个 Semaphore 名额只包住一次尝试，重试等待在名额外。获取名额后再次检查监听/通道、原有效期和 claim；冻结内容、时间戳、HMAC、30 秒窗口、最多三次、去重及 ACK 规则保持。
+- 首页/设置按全部启用通道显示已确认、失败、过时和待上报；可见页面每 15 秒更新一次新鲜度，没有新增后台轮询。通道详情显示最近尝试/成功、耗时和调度延后。
+- Room schema 2 → 3 只用三条 ALTER TABLE 添加 `heartbeatSuccessAt`、`heartbeatDurationMs`、`heartbeatDelayMs`。不重建、清空或改写配置/密钥/规则/转发记录，没有破坏性迁移；旧诊断缺省值不冒充历史成功。
+- `MPAY.Heartbeat` 日志仅含原因、通道本地 ID、耗时/延后及状态码；不输出通知正文、URL、密钥或签名。现有 `MPAY.Listener` 诊断保留。
+
+后端协议、180 秒显示阈值与缓存规范不变，本轮客户端升级不要求部署后端或迁移服务端数据库。
+
+### 1.0.1 构建交付
+
+2026-12-02 使用既有构建镜像、Gradle 缓存及原签名完成离线 `assembleRelease` 和 `lintRelease`，构建约 1 分钟。
+没有新增 Lint 问题；原有六项警告和剪贴板弃用提示保留。没有执行独立单元/仪器/业务测试或安装到设备。
+
+- APK：`clients/android/artifacts/MPAY监听助手-1.0.1.apk`，9,113,673 字节；包名 `cn.mpay.listener`，最低 API26、目标 API35。
+- APK SHA256：`f208b2f5dcadc8ddf5953e5360591eea89a16d6a4e36528a96db2f83f56c6615`。
+- 签名证书 SHA256：`9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715`，与 1.0.0 一致；签名目录只读挂载。
+- 58 份构建输入及下载摘要一致；KSP 已导出 Room schema3，静态对比确认原字段、规则/日志表和索引保持，仅通道增加三列诊断。
+- APK ZIP 16KB 对齐及八个原生库的 ELF LOAD 对齐核对通过；直接覆盖旧版，不先卸载或清除数据。配置/日志迁移、锁屏和断网恢复由用户真机验收。
+
+构建、签名、结构及下载证据位于本地 `runtime/backups/android-heartbeat-20261202-121854`。
 
 ### Docker 工作目录
 

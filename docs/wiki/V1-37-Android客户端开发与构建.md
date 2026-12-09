@@ -2,7 +2,7 @@
 
 客户端位于本地工作区的 `clients/android`，使用独立 Git 仓库，是单一 `app` 模块的 Gradle 工程。
 MPAY 后端仓库忽略整个 clients 目录，客户端源码、提交和发布单独管理；当前客户端仓库只在本地维护。
-采用原生 Kotlin + Compose，界面按已确认 Demo 实现，没有把 HTML 包装成 WebView。
+采用原生 Kotlin + Compose，使用原生页面。
 使用说明见 [Android 监听助手](V1-36-Android监听助手.md)。
 
 ## 工程结构
@@ -79,7 +79,7 @@ SDK 编译版本不等于最低安装系统版本。
 - Room schema 2 → 3 只用三条 ALTER TABLE 添加 `heartbeatSuccessAt`、`heartbeatDurationMs`、`heartbeatDelayMs`。不重建、清空或改写配置/密钥/规则/转发记录，没有破坏性迁移；旧诊断缺省值不冒充历史成功。
 - `MPAY.Heartbeat` 日志仅含原因、通道本地 ID、耗时/延后及状态码；不输出通知正文、URL、密钥或签名。现有 `MPAY.Listener` 诊断保留。
 
-后端协议、180 秒显示阈值与缓存规范不变，本轮客户端升级不要求部署后端或迁移服务端数据库。
+心跳复用既有后端协议、180 秒显示阈值及运行快照缓存，不需要独立心跳接口或服务端数据库表。
 
 ### 1.0.1 构建交付
 
@@ -123,8 +123,8 @@ gradle --no-daemon --console=plain :app:assembleRelease :app:lintRelease
 `keyAlias`、`keyPassword`。APK 位于 `app/build/outputs/apk/release/`。
 标准 Gradle Wrapper 同时保留；没有网络下载条件时，构建容器直接使用相同版本的预装 Gradle。
 
-检查范围为编译、Android Lint、资源/Manifest、APK 签名和打包结构。
-不执行 `test`、`connectedAndroidTest`、模拟器或真实付款。成功构建不代表真机验收通过。
+上述命令执行 release 编译和 Android Lint，产物还需核对资源/Manifest、APK 签名和打包结构。
+单元、仪器测试与真机收款检查按变更范围另行安排；release 构建结果只说明编译和静态检查情况。
 首次下载依赖会比后续增量构建慢；构建缓存需保留并按实际磁盘空间维护。
 
 ## 收款通知协议
@@ -210,7 +210,7 @@ RuntimeQueryService 合并到既有运行列表；原查询只补取配置创建
 原“采集状态”区块改名为“通道运行状态”，不新增菜单、区块或设备注册体系。
 采集专属错误、验证时间、耗时和批次只对采集插件展示；通知插件不读取采集摘要，失败批次显示“—”。心跳超时读取时按 180 秒计算，没有心跳即等待上报，不借用采集时间。
 最近活动按来源展示查单成功或有效心跳时间；详情补充设备、客户端及应用。
-本轮不添加外部掉线推送、定时扫描、自动停用通道、独立 heartbeat 路由或旧地址兼容。
+心跳只用于状态展示，不发送外部掉线通知，不自动停用通道。
 
 ## 本地数据库与恢复
 
@@ -302,123 +302,14 @@ adb logcat -d -v threadtime -s MPAY.Listener:I > mpay-listener-connection.log
 
 按 app_start/restore_broadcast、reconnect_requested、service_created/service_connected 的顺序定位；
 若出现 reconnect_reset_once 后仍然 reconnect_timeout，结合系统版本和授权开关结果继续核对。
-日志用于诊断，不能据此证明特定机型的升级和后台行为已通过验收；实际覆盖安装由用户真机验收。
+结合目标机型的覆盖安装、权限和后台运行结果分析日志；检查步骤见[真机验收](V1-36-Android监听助手.md#真机验收)。
 
-## 1.0.0 正式版构建记录
+## 交付包核对
 
-2026-11-08 完成正式版（versionCode=7）：内置规则revision=2、完整金额边界、付款模板、8dp删除菜单间距及页面文案精简；保留rc5日志分页/删除/弹窗与rc4监听恢复。
+1. 核对 APK 的包名、版本、最低和目标 API 与构建源码一致；包名保持 cn.mpay.listener，覆盖升级沿用原发布签名。
+2. 校验证书 SHA-256：`9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715`。签名不符时停止覆盖安装，不通过卸载旧版规避。
+3. 校验 APK 签名、ZIP 16KB 对齐及内置原生库 ELF LOAD 段对齐，记录最终 APK SHA-256、源码提交及构建输入摘要。
+4. 在目标手机检查安装、覆盖升级、配置与日志保留、监听恢复及心跳，按[使用说明的真机检查项目](V1-36-Android监听助手.md#真机验收)核对收款转发。构建和真机检查分别记录。
+5. 交付 APK 及同名摘要文件，保留上一版本和对应构建记录，避免将不同构建的 APK 与摘要混用。
 
-原镜像及Gradle缓存增量构建，`assembleRelease`、`lintRelease`在1分29秒完成。未新增Lint提示，原六项非阻断提示保留。未运行独立单元/仪器测试、模拟器、ADB安装、模拟通知或真实付款请求，实际收款由用户验收。
-
-- 安装包：`mpay-listener-1.0.0.apk`，9,096,833字节。
-- 包名：`cn.mpay.listener`，最低API26、目标API35。
-- 原签名证书SHA-256：`9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715`。
-- APK SHA-256：`b0571fc184850c00aaa733a8dd14c0288ee44bca3046387cf143186a3fbc50e0`。
-
-签名、ZIP16KB、八个原生库ELF LOAD对齐、57份源码构建输入和下载摘要均已核对。Manifest、Room schema2、DataStore、监听恢复、收款签名与重试实现保持；覆盖升级保留配置、密钥、规则和日志，原7/30天保留策略照常生效。
-
-## 1.0.0-rc5 构建记录
-
-2026-11-08 完成日志分页、单条删除、统一确认弹窗和轻提示；沿用 rc4 的覆盖安装监听恢复。
-复用原构建镜像、Gradle 缓存及签名，首次构建 1 分 31 秒；补充长提示三行限制后的最终增量构建 1 分 13 秒。
-编译和 Android Lint 通过，无新增 Lint 提示，原六项非阻断提示保留。
-
-- APK：`mpay-listener-1.0.0-rc5.apk`
-- 包名：`cn.mpay.listener`，versionCode=5，最低 API26、目标 API35。
-- 文件大小：9,112,869 字节。
-- 原签名证书 SHA-256：`9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715`。
-
-最终安装包 SHA-256：
-
-```text
-7600fd181081c731cec148da01368aede0e0ec74b374ced4edc81b9a39343b48
-```
-
-签名、ZIP 16KB、八个原生库 ELF LOAD 对齐、源码输入和下载摘要已核对。
-Room schema 2、Manifest、配置存储和收款/重试协议保持，没有新增迁移或清数据步骤。
-未执行独立单元/仪器测试、模拟器、ADB 安装、业务请求或实际日志删除，由用户真机验收。
-
-## 1.0.0-rc4 构建记录
-
-2026-11-08 release 编译与 Android Lint 通过，versionCode 为 4，APK 为 8,915,372 字节。
-复用现有固定构建镜像、Gradle 缓存和原发布签名，最终构建耗时 1 分 20 秒。
-证书 SHA-256 保持：
-
-```text
-9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715
-```
-
-APK SHA-256：
-
-```text
-b1fd5e4f933d24c2290122056281f062fc1b57a7fbd746b50f292947522e8821
-```
-
-包名、最低 API26、目标 API35、签名、ZIP16KB 和八个原生库 ELF LOAD 段对齐均已核对。
-源码与构建输入、下载摘要一致；Manifest、数据库/schema、配置存储、通知提取和收款转发链路静态核对无变化。
-Lint 无错误和新增提示，保留原有 6 条非阻断提示及一条编译接口弃用提示。
-没有执行独立单元、仪器、模拟器、数据库迁移或真实通知测试。
-覆盖安装后的恢复与红米 Note 14 Pro 实际表现由用户真机验收，不能把构建通过当成故障已在真机复现并消除。
-
-## 1.0.0-rc3 构建记录
-
-2026-11-08 release 编译与 Android Lint 通过，versionCode 为 3，APK 为 8,898,536 字节。
-最终构建使用原固定镜像、Gradle 缓存与发布签名，证书 SHA-256 保持：
-
-```text
-9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715
-```
-
-APK SHA-256：
-
-```text
-1dfbef7d129bd5b56755281245548f61d7ee212ebd7845d1191c1adf0f250736
-```
-
-包名、API26 最低版本和 API35 目标版本已核对；签名、ZIP 16KB 及八个原生库 ELF LOAD 段对齐通过。
-生成的 Room schema 2 仅替换通道密钥字段，规则表、日志表及索引保持；没有运行数据库迁移测试。
-本次新增的 Compose 参数规范提示已消除；Lint 无错误，保留原有 6 条非阻断提示。
-没有执行独立单元、仪器、模拟器或真实交易测试，切换效果、首尾行高与覆盖升级由用户真机验收。
-旧开发版密钥不转换，覆盖安装后需重新填写密钥并启用通道。
-
-## 1.0.0-rc2 构建记录
-
-2026-11-08 release 编译与 Android Lint 通过。APK 为 8,898,284 字节，versionCode 为 2，
-最低 API26、目标 API35，签名证书 SHA-256 与 rc1 完全一致：
-
-```text
-9a5b4bb07d0e52065e66ceebfa4cdee40edaa3810edcabca749af0f8c2097715
-```
-
-APK SHA-256：
-
-```text
-8c0854e13f09290325c1be9612e2c3e71c1e72c1130b765d046fe06ccf28fdc8
-```
-
-签名、ZIP 16KB 对齐及八个原生库的 ELF LOAD 段对齐检查通过；Room schema 与 rc1 摘要一致。
-Lint 无错误，仍有 6 条电池豁免、资源目录限定及品牌矢量长度提示；编译保留一条剪贴板接口弃用提示。
-没有设置 Lint 基线或屏蔽错误，没有执行独立单元、仪器、模拟器或真实交易测试。
-真实覆盖升级、通知与心跳、机型布局由用户验收；安装新版时不要先卸载旧版。
-
-## 1.0.0-rc1 构建记录
-
-2026-11-07 使用独立 MPAY 镜像完成 release APK 编译和 Android Lint。
-APK 大小 13,042,858 字节，包名、API 26 最低版本和 API 35 目标版本已从安装包读取确认。
-APK v2 签名校验通过，ZIP 16 KB 对齐及全部内置原生库的 LOAD 段对齐检查通过。
-
-SHA-256：
-
-```text
-cc90b5b8a33e56de87c1235576c3fbe7cedf618f18085bc95581f027c4c13798
-```
-
-Lint 没有错误；保留 6 条提示：用户主动请求电池优化豁免、最低版本资源目录限定，
-以及四处原有品牌矢量路径长度。另有 Compose 图标和剪贴板接口弃用提示，
-当前固定依赖仍支持这些接口。没有通过关闭 Lint、基线或忽略错误来放行构建。
-APK 的真实通知、后台运行及多机型界面仍待人工验收。
-
-Android 12 及以上显式关闭应用数据的云备份和设备迁移，只通过应用内导出配置，
-避免将本机通知和密钥自动复制到其他设备。相关平台依据：
-[Android 自动备份规则](https://developer.android.com/identity/data/autobackup)、
-[自适应应用图标](https://developer.android.com/develop/ui/compose/system/icon_design_adaptive)。
+Android 12 及以上关闭应用数据的云备份和设备迁移，只通过应用内导出配置，避免自动复制本机通知和密钥。平台说明见 [Android 自动备份规则](https://developer.android.com/identity/data/autobackup)；图标资源规范见[自适应应用图标](https://developer.android.com/develop/ui/compose/system/icon_design_adaptive)。

@@ -126,6 +126,24 @@
       ],
       "private_sdk_source": "premium_sdk/src/yeepay/Client.php",
       "sdk_class": "mpay\\premium\\yeepay\\Client"
+    },
+    {
+      "code": "shouqianbamall",
+      "files": [
+        "app/common/payment/ShouQianBaMallReceiptPayment.php"
+      ],
+      "requires": [
+        "public_support",
+        "native_sdk"
+      ],
+      "extensions": [
+        "curl",
+        "openssl",
+        "typephp_mpay_premium"
+      ],
+      "private_sdk_source": "premium_sdk/src/shouqianbamall/Client.php",
+      "sdk_class": "mpay\\premium\\shouqianbamall\\Client",
+      "min_native_version": "1.3.0"
     }
   ],
   "presentation": {
@@ -152,7 +170,7 @@
   "native_sdk": {
     "module": "typephp_mpay_premium",
     "file": "mpay_premium.so",
-    "version": "1.2.2",
+    "version": "1.3.0",
     "api_version": 3,
     "php_min": "8.4",
     "validated_target": "php84_linux_x86_64_nts",

@@ -46,10 +46,10 @@ Wiki 页面不保留 `.md` 扩展名，工具指南导出为独立的 `Wiki-发�
 
 客户站点的 `/docs/` 是静态接口文档，无需登录、网络 Markdown 服务或客户侧构建。正文唯一来源为 [易支付 V1 接口参考](../V1-16-易支付V1接口参考.md)，页面模板为 `local-api.template.html`，生成工具为 `build-local-api.mjs`。不要手改生成的 `public/docs/index.html` 或下载文件。
 
-维护者使用 Node.js 20+ 和 Marked 17.0.5。在源码根目录执行一次依赖安装，再生成；这些开发依赖不进入 PHP 客户安装包：
+维护者使用 Node.js 20+ 和 Marked 17.0.5。源仓库的 README 可以指向公开源码目录，导出清单仍只包含 Wiki 文件。修改易支付接口源文档或示例后，在源码根目录重新生成站内页面，检查后将变更的生成文件与源文档一并提交。已有固定版 Marked 时可跳过依赖安装。
 
 ```sh
-npm install --no-save --package-lock=false marked@17.0.5
+npm install --no-save --package-lock=false --ignore-scripts marked@17.0.5
 node docs/wiki/tools/build-local-api.mjs
 node docs/wiki/tools/build-local-api.mjs --check
 python docs/wiki/tools/wiki.py check

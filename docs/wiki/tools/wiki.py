@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -82,6 +83,39 @@ def anchors(text: str) -> set[str]:
     return found
 
 
+def source_targets(project: Path) -> set[Path]:
+    """README 可指向公共代码。仅增加链接目标，绝不扩展 Wiki 导出清单。"""
+    roots = ('app', 'config', 'database', 'route', 'view', 'public/assets')
+    support = ('docs/paid-plugins/README.md', 'docs/paid-plugins/delivery.json')
+    if (project / '.git').exists():
+        raw = subprocess.check_output(
+            ['git', '-C', str(project), 'ls-files', '-z', '--', *roots, *support]
+        )
+        names = raw.decode('utf-8').split('\0')
+    else:
+        # 源码压缩包没有 Git 索引，仅开放现有研发入口列出的目录及文件。
+        names = [*support, 'route/app.php', 'config/console.php']
+
+    targets = set()
+    for name in names:
+        path = project / name
+        if not name or not path.is_file() or path.resolve() != path:
+            continue
+        targets.add(path)
+        if name not in support:
+            for parent in path.parents:
+                if parent == project:
+                    break
+                targets.add(parent)
+    if not (project / '.git').exists():
+        for root in roots:
+            directory = project / root
+            if directory.is_dir() and directory.resolve() == directory:
+                targets.add(directory)
+                targets.update(p for p in directory.rglob('*') if p.is_dir() and p.resolve() == p)
+    return targets
+
+
 def check() -> list[Path]:
     public = files()
     errors = []
@@ -125,6 +159,7 @@ def check() -> list[Path]:
         project = SOURCE.parent.parent
         entrypoints = [project / 'README.md', SOURCE.parent / 'README.md']
         allowed = set(public + entrypoints + [project / 'LICENSE.txt'])
+        sources = source_targets(project)
         for path in entrypoints:
             text = FENCE.sub('', path.read_text(encoding='utf-8'))
             for match in list(LINK.finditer(text)) + list(HTML_LINK.finditer(text)):
@@ -134,7 +169,7 @@ def check() -> list[Path]:
                 # A README table of contents may target its own explicit anchor.
                 # Empty paths refer to the current file, not its parent directory.
                 target = (path.parent / unquote(parts.path)).resolve() if parts.path else path
-                if target not in allowed or not target.is_file():
+                if target not in sources and (target not in allowed or not target.is_file()):
                     raise ValueError(f'{path}: missing or non-public target {match.group(2)}')
                 if parts.fragment and target.suffix == '.md':
                     if unquote(parts.fragment) not in anchors(target.read_text(encoding='utf-8')):

@@ -13,6 +13,7 @@ use app\common\util\Clock;
 use app\common\util\SafeLogger;
 use app\exception\BusinessException;
 use app\exception\ReceiptCollectionException;
+use app\exception\ReceiptMessageException;
 use app\exception\UnsupportedPaymentOperationException;
 use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentCatalogRepository;
@@ -75,39 +76,33 @@ final class PayOrderCallbackService extends BaseService
         if (!preg_match('/^[a-f0-9]{32}$/D', $requestId)) {
             throw new InvalidArgumentException('回调请求编号无效');
         }
+        if (
+            !preg_match('/^(?:[1-9][0-9]{0,19}|P[0-9]{19})$/D', $identifier) ||
+            strlen($request->getInput()) + strlen($request->url()) > 65536
+        ) {
+            throw new BusinessException('来源入口参数无效', ApiResponseConstant::BAD_REQUEST);
+        }
+        // 定位来源后才开始记录回调。支付号使用原单快照，不依赖当前通道。
+        $receivedAt = $this->clock->now();
+        $pay = str_starts_with($identifier, 'P')
+            ? $this->orders->find($identifier) ??
+                throw new BusinessException('来源支付单不存在', ApiResponseConstant::NOT_FOUND)
+            : null;
+        $channel =
+            $pay === null
+                ? $this->channels->find($identifier) ??
+                    throw new BusinessException('来源通道不存在', ApiResponseConstant::NOT_FOUND)
+                : null;
+        $channelId = $pay === null ? $identifier : $pay['channel_id'];
         $notification = [
             'request_id' => $requestId,
-            'channel_id' => null,
-            'plugin_code' => null,
-            'pay_no' => null,
-            'received_at' => $this->clock->now()->format('Y-m-d H:i:s'),
+            'channel_id' => $channelId,
+            'plugin_code' => $pay === null ? $channel['plugin_code'] : $pay['plugin_code'],
+            'pay_no' => $pay === null ? null : $pay['pay_no'],
+            'received_at' => $receivedAt->format('Y-m-d H:i:s'),
         ];
         $plugin = null;
         try {
-            if (
-                !preg_match('/^(?:[1-9][0-9]{0,19}|P[0-9]{19})$/D', $identifier) ||
-                strlen($request->getInput()) + strlen($request->url()) > 65536
-            ) {
-                throw new BusinessException('来源入口参数无效', ApiResponseConstant::BAD_REQUEST);
-            }
-            $pay = str_starts_with($identifier, 'P')
-                ? $this->orders->find($identifier) ??
-                    throw new BusinessException('来源支付单不存在', ApiResponseConstant::NOT_FOUND)
-                : null;
-            $channelId = $pay === null ? $identifier : $pay['channel_id'];
-            // 支付号回调使用原单冻结配置，只有通道 ID 入口读取当前通道。
-            $channel =
-                $pay === null
-                    ? $this->channels->find($channelId) ??
-                        throw new BusinessException(
-                            '来源通道不存在',
-                            ApiResponseConstant::NOT_FOUND,
-                        )
-                    : null;
-            $notification['channel_id'] = $channelId;
-            $notification['plugin_code'] =
-                $pay === null ? $channel['plugin_code'] : $pay['plugin_code'];
-            $notification['pay_no'] = $pay === null ? null : $pay['pay_no'];
             $context =
                 $pay === null
                     ? $this->channelContext($channelId, $channel['api_config_id'])
@@ -144,10 +139,15 @@ final class PayOrderCallbackService extends BaseService
                 return $plugin->notifySuccess();
             }
             $results = $this->results->validateList($notificationResult, $context->payNo);
-        } catch (DbException | PDOException $error) {
+        } catch (DbException | PDOException | UnsupportedPaymentOperationException $error) {
             throw $error;
         } catch (Throwable $error) {
-            $this->recordFailure($notification, $error);
+            // 未通过入口认证的请求不写业务表，仍按插件协议应答。
+            if ($error instanceof ReceiptMessageException && $error->isUnauthenticated()) {
+                $this->logger->callbackRejected($notification, $error->reasonCode);
+            } else {
+                $this->recordFailure($notification, $error);
+            }
             return $this->failureReply($plugin, $error);
         }
         if ($results === []) {
@@ -173,12 +173,15 @@ final class PayOrderCallbackService extends BaseService
                     );
                 }
             } catch (DbException | PDOException $error) {
-                if ($failure !== null) {
+                if ($failure !== null && !($failure instanceof BusinessException)) {
                     $this->logger->exception($failure);
                 }
                 throw $error;
+            } catch (BusinessException $error) {
+                // 同批有程序故障时优先上抛，避免被前一笔业务拒绝掩盖。
+                $failure ??= $error;
             } catch (Throwable $error) {
-                if ($failure === null) {
+                if ($failure === null || $failure instanceof BusinessException) {
                     $failure = $error;
                 } else {
                     $this->logger->exception($error);
@@ -355,22 +358,10 @@ final class PayOrderCallbackService extends BaseService
             } catch (DbException | PDOException $error) {
                 throw $error;
             } catch (Throwable $error) {
-                // 本笔事务已结束；拒绝/故障不算匹配成功，也不能阻断批次里其他订单的独立确认。
-                $this->logger->record(
-                    'receipt.confirmation_rejected',
-                    [
-                        'pay_no' => $pay['pay_no'],
-                        'channel_id' => $channel['channel_id'],
-                        'plugin_code' => $plugin->getCode(),
-                        'trace_no' => $requestId,
-                        'reason_code' =>
-                            $error instanceof BusinessException
-                                ? 'business_rejected'
-                                : 'task_fault',
-                    ],
-                    'warning',
-                );
-                $this->logger->exception($error);
+                // 单笔拒绝已由确认入口记录，普通故障在此报告后继续下一笔。
+                if (!($error instanceof BusinessException)) {
+                    $this->logger->exception($error);
+                }
             }
         }
         return $matched;
@@ -487,27 +478,30 @@ final class PayOrderCallbackService extends BaseService
                     Result::CALLBACK_REJECTED,
                     $accepted['reason'],
                 );
-                // 确认已返回，日志不进入交易事务；只留受控原因和关联号，不保存未匹配流水。
-                // HTTP、采集及 pay() 成功结果共用此处，不能在只累计 matched 时丢掉拒绝原因。
-                $this->logger->record(
-                    'receipt.confirmation_rejected',
-                    [
-                        'pay_no' => $pay['pay_no'],
-                        'channel_id' => $context->channelId,
-                        'plugin_code' => $context->pluginCode,
-                        'trace_no' => $requestId,
-                        'reason_code' => $accepted['reason'],
-                    ],
-                    'warning',
-                );
+                $this->logConfirmationRejection($notification, $accepted['reason']);
             }
             return $accepted;
         } catch (DbException | PDOException $error) {
             throw $error;
         } catch (Throwable $error) {
             $this->recordFailure($notification, $error);
+            if ($error instanceof BusinessException) {
+                $this->logConfirmationRejection($notification, 'business_rejected');
+            }
             throw $error;
         }
+    }
+
+    /** 确认事务结束后只记已核对的关联号和原因，不记录候选流水。 */
+    private function logConfirmationRejection(array $notification, string $reason): void
+    {
+        $this->logger->record('receipt.confirmation_rejected', [
+            'pay_no' => $notification['pay_no'],
+            'channel_id' => $notification['channel_id'],
+            'plugin_code' => $notification['plugin_code'],
+            'trace_no' => $notification['request_id'],
+            'reason_code' => $reason,
+        ], 'warning');
     }
 
     /** 按原支付单快照装配通知；账号换 KEY、停用或通道换插件不改变旧单验签身份。 */
@@ -642,11 +636,12 @@ final class PayOrderCallbackService extends BaseService
 
     private function failureReply(?PaymentInterface $plugin, Throwable $error): string|Response
     {
-        if ($error instanceof BusinessException) {
-            $this->logger->exception($error);
-            if ($plugin !== null && !($error instanceof UnsupportedPaymentOperationException)) {
-                return $plugin->notifyFail($error->getMessage());
-            }
+        if (
+            $plugin !== null &&
+            $error instanceof BusinessException &&
+            !($error instanceof UnsupportedPaymentOperationException)
+        ) {
+            return $plugin->notifyFail($error->getMessage());
         }
         throw $error;
     }

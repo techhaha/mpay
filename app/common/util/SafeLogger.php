@@ -124,6 +124,25 @@ final class SafeLogger
         }
     }
 
+    /** 未认证回调按已定位的通道和原因约每分钟提示一次，缓存故障不改变拒绝应答。 */
+    public function callbackRejected(array $notification, string $reason): void
+    {
+        try {
+            $store = Cache::store('access');
+            $key = 'callback.rejected.' . $notification['channel_id'] . '.' . $reason;
+            if ($store->has($key) || !$store->set($key, 1, 60)) {
+                return;
+            }
+            $this->record('receipt.callback_rejected', [
+                'channel_id' => $notification['channel_id'],
+                'plugin_code' => $notification['plugin_code'],
+                'reason_code' => $reason,
+            ], 'warning');
+        } catch (Throwable) {
+            // 辅助诊断失败时不重试写日志。
+        }
+    }
+
     /**
      * 记录固定事件编码和允许的标量关联字段；未知字段/嵌套对象丢弃，允许字段仍须由调用方脱敏。
      * 不得把原始报文或秘密内容放进 pay_no、reason_code 等允许字段。

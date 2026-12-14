@@ -14,6 +14,7 @@ use app\common\util\Clock;
 use app\exception\BusinessException;
 use app\exception\PaymentDefinitiveException;
 use app\exception\PaymentUncertainException;
+use app\exception\ReceiptMessageException;
 use app\exception\UnsupportedPaymentOperationException;
 use InvalidArgumentException;
 use think\Request;
@@ -272,18 +273,15 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
         } elseif ($request->isPost()) {
             $parameters = $request->post();
         } else {
-            throw new BusinessException('第三方通知方法无效', ApiResponseConstant::BAD_REQUEST);
+            throw new ReceiptMessageException('invalid_envelope');
         }
         foreach ($parameters as $value) {
             if (!is_string($value)) {
-                throw new BusinessException(
-                    '第三方通知参数格式无效',
-                    ApiResponseConstant::BAD_REQUEST,
-                );
+                throw new ReceiptMessageException('invalid_envelope');
             }
         }
         if (!$this->signer->verify($parameters, $this->configuration['key'])) {
-            throw new BusinessException('第三方通知签名无效', ApiResponseConstant::FORBIDDEN);
+            throw new ReceiptMessageException('authentication_failed');
         }
         if (
             ($parameters['pid'] ?? null) !== $this->configuration['pid'] ||

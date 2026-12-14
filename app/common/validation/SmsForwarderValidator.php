@@ -37,7 +37,7 @@ final class SmsForwarderValidator extends Validate
         int $toleranceSeconds,
     ): array {
         if (!(clone $this)->failException(false)->check($input)) {
-            throw new ReceiptMessageException('invalid_message');
+            throw new ReceiptMessageException('invalid_envelope');
         }
         $timestamp = (int) $input['timestamp'];
         if (abs((int) $receivedAt->format('Uv') - $timestamp) > $toleranceSeconds * 1000) {

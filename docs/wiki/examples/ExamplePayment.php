@@ -4,10 +4,13 @@ declare(strict_types=1);
 namespace app\common\payment;
 
 use app\common\base\BasePayment;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
 use app\common\interface\PaymentInterface;
+use app\common\interface\PaymentOrderInterface;
 use app\exception\UnsupportedPaymentOperationException;
 use think\Request;
-use think\Response;
 
 /** 文档接口骨架；不连接平台，不接受交易，正式插件目录不会扫描此文件。 */
 final class ExamplePayment extends BasePayment implements PaymentInterface
@@ -30,42 +33,18 @@ final class ExamplePayment extends BasePayment implements PaymentInterface
         ],
     ];
 
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
+    {
+        return true;
+    }
+
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
     {
         throw new UnsupportedPaymentOperationException();
     }
 
-    public function query(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    public function close(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    /**
-     * 实际插件返回平级成功结果列表，包含原业务 paid_amount、实收 received_amount、来源 raw，
-     * 以及 pay_no/pay_type/paid_at/chan_order_no/chan_trade_no/event_key；详见开发文档。
-     * 此骨架不把未实现或验签失败伪装成空列表。
-     */
-    public function notify(Request|array $payload, array $context): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    public function notifySuccess(): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    public function notifyFail(string $message): string|Response
+    /** 验签并匹配后返回 list<PaymentConfirmation>，心跳单独应答。 */
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
         throw new UnsupportedPaymentOperationException();
     }

@@ -46,6 +46,8 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 
 ## 文件与依赖
 
+从公共提交 `77f74cd` 起，六款动态码入口和另外两款主动查账插件共用代理配置。升级时使用同一版本的主程序，核对 `public_support` 中的 HTTP 客户端、代理配置服务、采集调度与设置页资源。更新后刷新插件定义，按[网络代理说明](../wiki/V1-29-后台设置与日常检查.md#网络代理)检查全局与账号配置。只替换 PHP 入口可能缺少依赖。当前公共入口依赖同版 BasePayment 的默认拒绝、正金额检查和只读 DTO。prepare 返回 pay_amount，付款确认使用 orderAmount 与 receivedAmount。原生 SDK 的字段和 ABI 保持不变。
+
 [delivery.json](delivery.json) 的 `native_sdk.version` 是本次配套扩展版本，应与 project.yml 及该包的 build_info.json 一致。`plugins[].min_native_version` 是入口允许的最低版本，可以低于配套版本。核对扩展时还要检查 SDK API、PHP 环境、依赖及授权。
 
 `delivery.json` 的 `plugins[].files` 是随 `v1` 提供的明文入口，不再属于保密清单。使用收费功能仍须安装 `native_sdk` 中与目标环境匹配的二进制包并填写授权码。`private_sdk_source`、`native_sdk.private_shared_sources` 和 `private_roots` 只描述私有 SDK，不是客户源码包文件。`public_support` 和 `crypto` 由基础版提供；未安装收费扩展仍可读取插件说明，实际使用由入口既有环境检查提示，不影响免费插件。
@@ -96,15 +98,15 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 订单上下文和建码进度是两个独立参数，入口按各 SDK 签名调用：
 
 ```php
-$created = $this->sdk()->create($this->configuration, $session, $order, $meta, $deadline);
+$created = $this->sdk()->create($this->configuration, $session, $platformOrder, $meta, $deadline);
 ```
 
 普通创建使用 create(array $config, array &$session, array $order, array $meta, DateTimeImmutable $deadline): array；星驿付最后保留 callable $checkpoint。
 
-- $order：框架提供的原 pay 订单上下文，包含本站回调地址等信息。
+- $platformOrder 由入口将 PaymentRequest 的 payNo、orderAmount、notifyUrl 映射为 pay_no、amount、notify_url，不传整份 DTO 或订单扩展。
 - $meta：原 prepare 返回的当前建码进度，包含金额、平台单号和处理阶段。
 
-SDK 按对应平台需要读取独立的 $meta，不从 order.extra.dynamic_receipt 拆取进度；调用方不为传参改写 $order。数据库原有 dynamic_receipt 保存位置、事务锁、执行权检查、阶段回写、结果及授权时机保持不变。不新增包装对象、辅助接口或旧签名兼容分支。
+SDK 继续使用独立的 $meta。公开入口通过 PaymentOrderInterface 在平台请求前保存创建事实，后续进度写入 plugin_json。SDK 接口代际独立于 PHP 入口合同，旧版入口不能覆盖新版核心。星驿付继续在每次检查点完成后保存进度。
 
 源码模式和原生扩展均使用 API_VERSION=3。各入口在 init 检查自己的最低扩展版本和 API；接口不匹配时明确拒绝运行，不能混用不同 API 的入口和扩展。
 

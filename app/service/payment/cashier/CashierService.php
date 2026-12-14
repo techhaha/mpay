@@ -79,8 +79,8 @@ final class CashierService extends BaseService
      */
     private function present(BizOrder $biz, ?PayOrder $pay, DateTimeImmutable $now): array
     {
-        $context = $pay === null ? [] : $pay['ext_json']['payment_context'] ?? [];
-        $material = $pay === null ? null : $pay['ext_json']['presentation'] ?? null;
+        $context = $pay === null ? [] : $pay['ext_json'] ?? [];
+        $material = $pay === null ? null : $pay['presentation_json'] ?? null;
         $state = $this->state($biz, $pay, $context['execution'] ?? null, is_array($material), $now);
         $type = $context['pay_type'] ?? null;
         if ($pay !== null && !PaymentTypeCode::valid($type)) {
@@ -98,7 +98,7 @@ final class CashierService extends BaseService
             $state['status'] === TradeConstant::ORDER_STATUS_SUCCESS
                 ? $pay?->receivedAmount()
                 : ($state['can_pay']
-                    ? $pay->receiptAmount()
+                    ? (int) $pay['pay_amount']
                     : null);
         $methods = $state['can_select']
             ? $this->paymentMethods($biz['app_id'], (int) $biz['order_amount'])
@@ -113,7 +113,7 @@ final class CashierService extends BaseService
                 $type === null ? array_column($methods, 'code') : [$type],
             ),
             'test_mode' =>
-                ($pay['ext_json']['personal_receipt']['test_only'] ?? false) === true ||
+                ($pay['ext_json']['test_only'] ?? false) === true ||
                 $this->config->get('mpay.environment') === 'testing',
         ];
     }
@@ -196,7 +196,7 @@ final class CashierService extends BaseService
                     'amount' => $amount === null ? null : Money::format($amount),
                     'pay_no' => $biz['active_pay_no'],
                     'test_mode' =>
-                        ($pay['ext_json']['personal_receipt']['test_only'] ?? false) === true ||
+                        ($pay['ext_json']['test_only'] ?? false) === true ||
                         $this->config->get('mpay.environment') === 'testing',
                 ];
             }
@@ -424,8 +424,8 @@ final class CashierService extends BaseService
         $pay =
             $biz['active_pay_no'] === null ? null : $this->payOrders->find($biz['active_pay_no']);
         $this->assertLink($biz, $pay);
-        // 完整读取额外核对金额；轻量状态查询无需加载金额快照。
-        if ($pay !== null && $pay->originalAmount() !== (int) $biz['order_amount']) {
+        // 应付允许插件上调，不能低于业务原价。轻量状态查询不加载金额。
+        if ($pay !== null && (int) $pay['pay_amount'] < (int) $biz['order_amount']) {
             throw new RuntimeException('收银台业务与支付状态不一致');
         }
         return [$biz, $pay];

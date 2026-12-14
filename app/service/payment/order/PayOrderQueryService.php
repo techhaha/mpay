@@ -17,7 +17,6 @@ use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentCatalogRepository;
 use app\repository\payment\notify\NotifyAttemptRepository;
 use app\repository\payment\notify\NotifyTaskRepository;
-use app\repository\payment\receipt\ReceiptFlowRepository;
 use app\repository\payment\trade\BizOrderRepository;
 use app\repository\payment\trade\PayOrderOperationLogRepository;
 use app\repository\payment\trade\PayOrderRepository;
@@ -42,7 +41,6 @@ final class PayOrderQueryService extends BaseService
         private readonly PayOrderRepository $payOrders,
         private readonly NotifyTaskRepository $tasks,
         private readonly NotifyAttemptRepository $attempts,
-        private readonly ReceiptFlowRepository $flows,
         private readonly PayOrderOperationLogRepository $operations,
         private readonly PayOrderActionResolverService $actions,
         private readonly AdminUserRepository $admins,
@@ -73,7 +71,7 @@ final class PayOrderQueryService extends BaseService
 
     /**
      * @return array{order:array<string,mixed>,notification:?array,refunds:list<array>,
-     *     refund_summary:array{paid_amount:?string,refunded_amount:string,pending_amount:string,
+     *     refund_summary:array{received_amount:?string,refunded_amount:string,pending_amount:string,
      *         available_amount:string,has_unresolved:bool,status_label:string,request_no:string},
      *     actions:array<string,bool|string|null>}
      */
@@ -89,21 +87,8 @@ final class PayOrderQueryService extends BaseService
                 $pay === null
                     ? null
                     : $this->tasks->findByEvent(NotifyConstant::EVENT_PAY_SUCCESS, $pay['pay_no']);
-            $receipt =
-                $pay === null || $pay['receipt_flow_id'] === null
-                    ? null
-                    : $this->flows->find($pay['receipt_flow_id']);
-            if (
-                $pay !== null &&
-                $pay['receipt_flow_id'] !== null &&
-                ($receipt === null ||
-                    $receipt['receipt_scope_key'] !== $pay['receipt_scope_key'] ||
-                    $receipt['pay_no'] !== $pay['pay_no'])
-            ) {
-                throw new RuntimeException('支付关联流水与原范围不一致');
-            }
             // 只取原单保存的产品/动作标识，不读取活动插件推测，也不公开其他展示参数。
-            $presentation = $pay === null ? [] : $pay['ext_json']['presentation'] ?? [];
+            $presentation = $pay === null ? [] : $pay['presentation_json'] ?? [];
             $refunds = $pay === null ? [] : $this->refunds->forPayment($pay['pay_no']);
             $totals = [
                 'count' => count($refunds),
@@ -149,10 +134,10 @@ final class PayOrderQueryService extends BaseService
                     $refunds,
                 ),
                 'refund_summary' => [
-                    'paid_amount' =>
-                        $summary['paid_amount'] === null
+                    'received_amount' =>
+                        $summary['received_amount'] === null
                             ? null
-                            : Money::format($summary['paid_amount']),
+                            : Money::format($summary['received_amount']),
                     'refunded_amount' => Money::format($summary['refunded_amount']),
                     'pending_amount' => Money::format($summary['pending_amount']),
                     'available_amount' => Money::format($summary['available_amount']),
@@ -269,7 +254,6 @@ final class PayOrderQueryService extends BaseService
                                 'paid_at',
                                 'platform_trade_no',
                                 'reference',
-                                'flow_id',
                                 'close_semantics',
                                 'notify_no',
                                 'attempt_no',
@@ -370,7 +354,7 @@ final class PayOrderQueryService extends BaseService
                     '未决退款占用（元）',
                     '剩余可退（元）',
                     '业务金额（元）',
-                    '提示付款金额（元）',
+                    '应付金额（元）',
                     '已确认实收（元）',
                     '提示偏移（元）',
                     '实收与业务差额（元）',
@@ -403,7 +387,7 @@ final class PayOrderQueryService extends BaseService
                             $row['refund_pending_amount'],
                             $row['refundable_amount'] ?? '',
                             $row['order_amount'],
-                            $row['receipt_amount'] ?? '',
+                            $row['pay_amount'] ?? '',
                             $row['received_amount'] ?? '',
                             $row['offset_amount'] ?? '',
                             $row['received_difference'] ?? '',
@@ -508,7 +492,7 @@ final class PayOrderQueryService extends BaseService
 
     /**
      * @param array<int|string,string> $typeCodes 含已停用方式的字典，关联依据为支付单冻结的 pay_type_id。
-     * @param array{status:string,status_label:string,paid_amount:?int,refunded_amount:int,pending_amount:int,available_amount:int,has_unresolved:bool} $refund 同一读取快照的退款汇总，金额为分。
+     * @param array{status:string,status_label:string,received_amount:?int,refunded_amount:int,pending_amount:int,available_amount:int,has_unresolved:bool} $refund 同一读取快照的退款汇总，金额为分。
      * @return array<string,mixed> 未选择方式和未确认实收保留 null；字典缺失时仍保留方式 ID 供区分异常。
      */
     private function row(
@@ -524,7 +508,7 @@ final class PayOrderQueryService extends BaseService
                 ($pay['pay_no'] !== $biz['active_pay_no'] ||
                     $pay['biz_no'] !== $biz['biz_no'] ||
                     (int) $pay['status'] !== (int) $biz['status'] ||
-                    $pay->originalAmount() !== (int) $biz['order_amount']))
+                    (int) $pay['pay_amount'] < (int) $biz['order_amount']))
         ) {
             throw new RuntimeException('业务单与支付尝试不一致');
         }
@@ -564,7 +548,7 @@ final class PayOrderQueryService extends BaseService
             'refund_pending_amount' => Money::format($refund['pending_amount']),
             'refundable_amount' =>
                 (int) $biz['status'] === TradeConstant::ORDER_STATUS_SUCCESS &&
-                $refund['paid_amount'] !== null
+                $refund['received_amount'] !== null
                     ? Money::format($refund['available_amount'])
                     : null,
             'order_amount' => Money::format((int) $biz['order_amount']),
@@ -574,7 +558,7 @@ final class PayOrderQueryService extends BaseService
             'pay_no' => $pay === null ? null : $pay['pay_no'],
             'pay_type_id' => $pay === null ? null : $pay['pay_type_id'],
             'pay_type' => $pay === null ? null : $typeCodes[$pay['pay_type_id']] ?? null,
-            'receipt_amount' => $pay === null ? null : Money::format((int) $pay->receiptAmount()),
+            'pay_amount' => $pay === null ? null : Money::format((int) $pay['pay_amount']),
             'received_amount' =>
                 $pay === null || $pay->receivedAmount() === null
                     ? null
@@ -582,7 +566,7 @@ final class PayOrderQueryService extends BaseService
             'offset_amount' =>
                 $pay === null
                     ? null
-                    : Money::format((int) $pay->receiptAmount() - $pay->originalAmount()),
+                    : Money::format((int) $pay['pay_amount'] - (int) $biz['order_amount']),
             'received_difference' =>
                 $pay === null || $pay->receivedAmount() === null
                     ? null
@@ -612,7 +596,7 @@ final class PayOrderQueryService extends BaseService
      * 未决优先，全退只比较累计成功退款与实付，不用剩余可退额度推断。
      *
      * @param array{count?:int,refunded?:int,processing?:int,unknown?:int} $totals
-     * @return array{status:string,status_label:string,paid_amount:?int,refunded_amount:int,
+     * @return array{status:string,status_label:string,received_amount:?int,refunded_amount:int,
      *     pending_amount:int,available_amount:int,has_unresolved:bool}
      */
     private function refundSummary(?PayOrder $pay, array $totals): array
@@ -639,7 +623,7 @@ final class PayOrderQueryService extends BaseService
                 'refund_failed' => '退款未成功',
                 default => '尚未退款',
             },
-            'paid_amount' => $received,
+            'received_amount' => $received,
             'refunded_amount' => $refunded,
             'pending_amount' => $processing + $unknown,
             'available_amount' => max(0, ($received ?? 0) - $refunded - $processing - $unknown),

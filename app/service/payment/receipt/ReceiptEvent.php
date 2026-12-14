@@ -4,21 +4,22 @@ declare(strict_types=1);
 namespace app\service\payment\receipt;
 
 /**
- * 回调服务核对插件标准结果后构造的内部到账输入；插件无需依赖此对象，构造本身不证明验签。
+ * 锁内确定原单与渠道引用后生成的到账证据。插件只交付 PaymentConfirmation。
  * 范围和配置版本必须来自服务端上下文，不能直接反序列化匿名 HTTP 正文。
  * 格式与持久化边界由 ReceiptRecordValidator 和服务端配置入口核验；本对象不重复验证。
  * 只保存核对需要的字段及摘要，不携带凭证、完整报文或任意平台扩展数组。
  *
- * @internal 仅由 PayOrderCallbackService 在标准结果验证后构造；插件返回数组，不能直接构造到账事件。
+ * @internal 交易确认在生命周期事务内构造，数据库升级也按同一格式核实原摘要。
  */
 final readonly class ReceiptEvent
 {
     /**
      * @param string $eventKey 对应插件的事件引用；手机兼容编号包含通知 timestamp，重投需保留原字段才能同键去重。
-     * @param int $amount 来源合同定义的真实收款交易金额，整数分且大于零。
+     * @param int $orderAmount 插件报告的业务原价，锁内按关联业务单复核。
+     * @param int $receivedAmount 来源合同定义的真实收款交易金额，整数分且大于零。
      * @param string $paidAt 已验证的付款时间；来源未提供时由插件使用本次接收时间。
      * @param string|null $platformTradeNo 真实平台交易号；没有时为 null，监听合成编号仅放在 eventKey。
-     * @param string $channelOrderNo 稳定业务订单引用；插件可在来源缺失时生成，不能冒充真实交易号。
+     * @param string $channelOrderNo 已核对的最终订单引用，参与摘要和落库，不能冒充真实交易号。
      * @param string $pluginCode 服务端授权的插件编码，不能由平台正文指定。
      * @param string $pluginVersion 实际解析本次事件的已安装代码版本，供来源审计回溯。
      * @param string $configurationId PaymentPluginConf 的数据库 ID；configVersion 是该配置下的版本号。
@@ -28,7 +29,7 @@ final readonly class ReceiptEvent
         public int $configVersion,
         public string $payType,
         public string $eventKey,
-        public int $amount,
+        public int $receivedAmount,
         public string $paidAt,
         public ?string $platformTradeNo,
         public string $channelOrderNo,
@@ -36,6 +37,7 @@ final readonly class ReceiptEvent
         public string $pluginVersion,
         public string $configurationId,
         public string $payNo,
+        public int $orderAmount,
     ) {}
 
     /**
@@ -69,7 +71,7 @@ final readonly class ReceiptEvent
                     'plugin_code' => $this->pluginCode,
                     'event_key' => $this->eventKey,
                     'pay_type' => $this->payType,
-                    'amount' => $this->amount,
+                    'amount' => $this->receivedAmount,
                     'platform_trade_no' => $this->platformTradeNo,
                     'channel_order_no' => $this->channelOrderNo,
                 ],

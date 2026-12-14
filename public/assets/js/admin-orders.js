@@ -302,7 +302,7 @@ MpayAdmin.ready(async function () {
     }
     function refundFacts(summary) {
         return UI.facts({
-            '已确认实际支付（元）': summary.paid_amount,
+            '已确认实际支付（元）': summary.received_amount,
             '已退款（元）': summary.refunded_amount,
             '处理中 / 待核实（元）': summary.pending_amount,
             '剩余可退（元）': summary.available_amount,
@@ -334,7 +334,7 @@ MpayAdmin.ready(async function () {
             : UI.notice('尚无商户通知');
         const refunds =
             refundFacts(data.refund_summary) +
-            (order.status === 2 && data.refund_summary.paid_amount === null
+            (order.status === 2 && data.refund_summary.received_amount === null
                 ? UI.notice('支付单缺少已确认的实际支付金额，暂不能申请退款。', true)
                 : '') +
             (data.refund_summary.has_unresolved
@@ -375,7 +375,7 @@ MpayAdmin.ready(async function () {
             '<div class="admin-form-grid">' +
             [
                 ['订单原金额', order.order_amount],
-                ['提示付款金额', order.receipt_amount],
+                ['应付金额', order.pay_amount],
                 ['已确认实收', order.received_amount],
             ]
                 .map(

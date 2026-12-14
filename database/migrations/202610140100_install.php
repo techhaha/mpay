@@ -69,7 +69,7 @@ CREATE TABLE ma_pay_callback_log (
   `pay_no` varbinary(64) DEFAULT NULL COMMENT '可信关联支付单；无法定位时为NULL',
   `request_id` varbinary(64) NOT NULL COMMENT '请求或采集批次关联编号，同批多笔共用',
   `received_at` datetime NOT NULL COMMENT '系统接收本次通知的时间，上海时区',
-  `event_key` varbinary(128) DEFAULT NULL COMMENT '来源事件编号，可重复；真正消费约束在成功流水表',
+  `event_key` varbinary(128) DEFAULT NULL COMMENT '本次回调事件编号，可重复，支付单负责唯一消费',
   `amount` int(10) unsigned DEFAULT NULL COMMENT '核验后的用户实际支付金额，整数分；未匹配为NULL',
   `paid_at` datetime DEFAULT NULL COMMENT '核验后的付款时间；未匹配为NULL',
   `result_status` tinyint(3) unsigned NOT NULL COMMENT '回调处理结果：1确认成功，2重复通知，3拒绝，4异常，5忽略',
@@ -86,7 +86,7 @@ CREATE TABLE ma_pay_callback_log (
   KEY `idx_callback_channel` (`channel_id`,`received_at`,`id`),
   KEY `idx_callback_pay_received` (`pay_no`,`received_at`,`id`),
   KEY `idx_callback_request` (`request_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC COMMENT='所有来源的统一收款回调记录，与最终成功流水防重事实分工'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC COMMENT='收款回调处理记录，每次投递独立记录，支付单保存最终证据'
 SQL,
 
     'ma_pay_order_operation_log' => <<<'SQL'
@@ -263,7 +263,6 @@ CREATE TABLE ma_biz_order (
   `merchant_order_no` varbinary(256) NOT NULL COMMENT '商户提交的外部订单号，在所属应用内唯一',
   `subject` varchar(256) COLLATE utf8mb4_bin NOT NULL COMMENT '商户提交的商品或订单标题',
   `order_amount` int(10) unsigned NOT NULL COMMENT '商户原始订单金额，单位分，不随识别金额偏移变化',
-  `paid_amount` int(10) unsigned NOT NULL DEFAULT '0' COMMENT '已确认支付的业务金额，单位分；未支付为0，实际到账证据另存支付单',
   `status` tinyint(3) unsigned NOT NULL DEFAULT '0' COMMENT '交易状态（TradeConstant）：0待发起支付，1等待付款，2支付成功，3支付失败，4已关闭，5已超时',
   `active_pay_no` varbinary(64) DEFAULT NULL COMMENT '本业务单的支付单号，关联ma_pay_order.pay_no；未选择方式时为NULL',
   `attempt_count` tinyint(3) unsigned NOT NULL DEFAULT '0' COMMENT '已创建支付尝试数：0未创建，1已创建；当前不允许第二次尝试',
@@ -396,26 +395,31 @@ CREATE TABLE ma_pay_order (
   `channel_revision_id` bigint(20) unsigned NOT NULL COMMENT '下单冻结的通道快照ID，关联ma_payment_channel_revision.id',
   `pay_type_id` bigint(20) unsigned NOT NULL COMMENT '本次支付方式ID，关联ma_payment_type.id',
   `plugin_code` varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '本次冻结的插件编码，不随当前通道改插件而变化',
-  `pay_amount` int(10) unsigned NOT NULL COMMENT '支付金额，单位分；收款准备后可为识别金额，确认成功后恢复原金额',
+  `pay_amount` bigint unsigned NOT NULL COMMENT '本次应付金额（分），初始取业务原价，准备后按原付款要求保留',
   `receipt_scope_key` varbinary(64) NOT NULL COMMENT '收款匹配范围键，关联ma_receipt_scope.receipt_scope_key',
-  `receipt_flow_id` bigint(20) unsigned DEFAULT NULL COMMENT '最终绑定到账流水ID，关联ma_receipt_flow.id；未绑定或仅人工确认时可为NULL',
   `confirmation_source` tinyint(3) unsigned DEFAULT NULL COMMENT '收款确认依据（TradeConstant）：1插件确认，2人工确认；NULL尚未确认',
   `status` tinyint(3) unsigned NOT NULL DEFAULT '0' COMMENT '交易状态（TradeConstant）：0待发起支付，1等待付款，2支付成功，3支付失败，4已关闭，5已超时',
   `channel_order_no` varbinary(128) DEFAULT NULL COMMENT '插件或平台受理订单号；平台未提供时为NULL',
-  `channel_trade_no` varbinary(128) DEFAULT NULL COMMENT '插件确认的交易编号，可能为平台流水号或监听合成编号；未提供时为NULL',
+  `channel_trade_no` varbinary(128) DEFAULT NULL COMMENT '真实平台交易号，无真实交易号时为NULL，不使用事件键补缺',
   `request_at` datetime DEFAULT NULL COMMENT '首次认领插件支付执行时间，上海时区；尚未执行时为NULL',
   `expire_at` datetime NOT NULL COMMENT '该支付尝试的有效截止时间，上海时区',
   `paid_at` datetime DEFAULT NULL COMMENT '已核实的付款时间，上海时区；未成功为NULL',
   `closed_at` datetime DEFAULT NULL COMMENT '支付单本地关闭时间，上海时区；未关闭为NULL',
   `failed_at` datetime DEFAULT NULL COMMENT '支付单确定失败记录时间，上海时区；未失败为NULL',
   `timeout_at` datetime DEFAULT NULL COMMENT '支付单本地超时记录时间，上海时区；未标记为NULL',
-  `ext_json` json DEFAULT NULL COMMENT '支付执行上下文及personal_receipt JSON，含原金额、识别金额、实收证据和付款材料',
+  `ext_json` json NOT NULL COMMENT '核心上下文，含支付方式、版本、执行权及首次到账来源证据',
+  `received_amount` bigint unsigned DEFAULT NULL COMMENT '确认实收金额（分），未确认时为NULL，退款和统计依据',
+  `event_key` varbinary(128) DEFAULT NULL COMMENT '最终绑定的收款事件标识，同一插件内唯一，未绑定时为NULL',
+  `receipt_digest` char(64) COLLATE utf8mb4_bin DEFAULT NULL COMMENT '首次到账稳定交易事实的SHA-256摘要，与回调原文摘要独立',
+  `requires_receipt` tinyint unsigned DEFAULT NULL COMMENT '首次执行冻结的自动确认要求，1必须绑定流水，0允许平台订单确认，NULL未执行',
+  `plugin_json` json DEFAULT NULL COMMENT '当前插件私有订单数据，仅由插件解释',
+  `presentation_json` json DEFAULT NULL COMMENT '已校验的收银台公开付款材料快照',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录创建时间，上海时区',
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录最后更新时间，上海时区',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_pay_no` (`pay_no`),
   UNIQUE KEY `uk_pay_biz_attempt` (`biz_no`,`attempt_no`),
-  UNIQUE KEY `uk_pay_flow` (`receipt_flow_id`),
+  UNIQUE KEY `uk_pay_plugin_event` (`plugin_code`,`event_key`),
   UNIQUE KEY `uk_pay_plugin_trade` (`plugin_code`,`channel_trade_no`),
   KEY `idx_pay_poll_group` (`poll_group_id`),
   KEY `idx_pay_paid` (`status`,`paid_at`,`id`),
@@ -472,34 +476,6 @@ CREATE TABLE ma_notify_task (
   CONSTRAINT `fk_notify_credential` FOREIGN KEY (`credential_version_id`) REFERENCES `ma_payment_app_key` (`id`),
   CONSTRAINT `fk_notify_pay` FOREIGN KEY (`pay_no`) REFERENCES `ma_pay_order` (`pay_no`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC COMMENT='支付成功的商户通知责任，冻结原签名和目标；调度状态与历史有效应答分开'
-SQL,
-
-    'ma_receipt_flow' => <<<'SQL'
-CREATE TABLE ma_receipt_flow (
-  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT COMMENT '自增主键，供系统内部关联',
-  `receipt_scope_key` varbinary(64) NOT NULL COMMENT '收款匹配范围键，关联ma_receipt_scope.receipt_scope_key',
-  `plugin_code` varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '识别到账事实的插件编码',
-  `event_key` varbinary(128) NOT NULL COMMENT '稳定来源事件标识，与插件编码共同防重复消费',
-  `payload_digest` char(64) COLLATE utf8mb4_bin NOT NULL COMMENT '稳定交易事实的SHA-256摘要，不含时间兜底值或原文',
-  `platform_trade_no` varbinary(128) DEFAULT NULL COMMENT '真实第三方流水号；NULL表示来源未提供，不填合成编号',
-  `amount` int(10) unsigned NOT NULL COMMENT '本条核实到账金额，单位分，不是业务订单原金额',
-  `paid_at` datetime NOT NULL COMMENT '首次确认的付款时间，上海时区；来源缺失时使用接收时间',
-  `received_at` datetime NOT NULL COMMENT '系统接收该到账事实的时间，上海时区，区别于实际付款时间',
-  `reason_code` varchar(64) COLLATE utf8mb4_bin DEFAULT NULL COMMENT '到账确认或依据补充的诊断原因码；NULL无附加原因',
-  `pay_no` varbinary(64) NOT NULL COMMENT '最终匹配支付单号，关联ma_pay_order.pay_no，唯一且不得换绑',
-  `evidence_json` json DEFAULT NULL COMMENT '经标准化和字段筛选的到账依据JSON；NULL无附加依据，不保留完整平台报文',
-  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录创建时间，上海时区',
-  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录最后更新时间，上海时区',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_flow_pay` (`pay_no`),
-  UNIQUE KEY `uk_flow_event` (`plugin_code`,`event_key`),
-  UNIQUE KEY `uk_flow_plugin_trade` (`plugin_code`,`platform_trade_no`),
-  KEY `idx_receipt_received` (`received_at`,`id`),
-  KEY `idx_receipt_platform_trade` (`receipt_scope_key`,`platform_trade_no`),
-  KEY `idx_receipt_paid` (`paid_at`,`pay_no`),
-  CONSTRAINT `fk_flow_pay` FOREIGN KEY (`pay_no`) REFERENCES `ma_pay_order` (`pay_no`),
-  CONSTRAINT `fk_flow_scope` FOREIGN KEY (`receipt_scope_key`) REFERENCES `ma_receipt_scope` (`receipt_scope_key`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC COMMENT='已最终匹配订单的到账事实，一条流水仅绑定一笔支付单，未匹配流水不入库'
 SQL,
 
     'ma_refund_order' => <<<'SQL'

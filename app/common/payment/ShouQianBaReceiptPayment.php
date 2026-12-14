@@ -3,9 +3,15 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use DateTimeImmutable;
+use DateTimeZone;
+use RuntimeException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
-use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
+use app\common\interface\PaymentOrderInterface;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\sdk\shouqianba\ShouQianBaClient;
 use app\common\util\Clock;
@@ -15,20 +21,10 @@ use app\common\util\SafeLogger;
 use app\exception\BusinessException;
 use app\exception\ReceiptCollectionException;
 use app\exception\UnsupportedPaymentOperationException;
-use app\model\payment\PayOrder;
-use app\repository\payment\config\PaymentChannelRepository;
-use app\repository\payment\trade\BizOrderRepository;
-use app\repository\payment\trade\PayOrderRepository;
 use app\service\system\config\ProxyConfigService;
-use DateTimeImmutable;
-use DateTimeZone;
-use LogicException;
-use RuntimeException;
-use think\Request;
-use think\Response;
 use think\Cache;
 use think\Config;
-use think\facade\Db;
+use think\Request;
 
 /** 收钱吧码牌插件：SDK 处理登录及交易页，本类解释成功状态、原交易金额、方式、终端和备注。 */
 final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptCollectorInterface
@@ -140,9 +136,6 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
     ];
 
     public function __construct(
-        private readonly PayOrderRepository $orders,
-        private readonly BizOrderRepository $businessOrders,
-        private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
         private readonly HttpClient $http,
         private readonly ProxyConfigService $proxies,
@@ -156,93 +149,60 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
         return $this->paymentInfo['prelogin'] ?? false;
     }
 
-    /** 按当前通道准备识别值并生成静态码材料；事务提交后返回 pending，不推进交易成功。 */
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
     {
-        $prepared = $this->prepareReceipt($order['pay_no'], $order['channel_id']);
-        $meta = $this->receiptMeta($prepared['ext_json']);
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => null,
-            'chan_trade_no' => null,
-            'pay_type' => $order['pay_type_code'],
-            'pay_product' => 'shouqianba_qrcode',
-            'pay_action' => 'display_qrcode',
-            'presentation' => [
+        return true;
+    }
+
+    /** 按当前通道准备识别值并生成静态码材料；事务提交后返回 pending，不推进交易成功。 */
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
+    {
+        $meta = $this->prepareReceipt($order, $access);
+        return PaymentResult::pending(
+            $order->payNo,
+            $order->payType,
+            'shouqianba_qrcode',
+            'display_qrcode',
+            [
                 'pay_page' => 'page',
                 'pay_params' => [
                     '_page' => 'receiptQrcode',
                     'qrcode_content' => $this->getConfig('receipt_qrcode_content') ?: null,
-                    'qrcode_image_url' => $order['assets']['receipt_qrcode_image'] ?? null,
+                    'qrcode_image_url' => $order->assets['receipt_qrcode_image'] ?? null,
                     'instruction' => $meta['match_mode'] === 'remark' ? 'manual_remark' : 'scan',
                     'remark' => $meta['remark'],
                 ],
             ],
-        ];
+        );
     }
 
-    /**
-     * 先保存原金额，再把 pay_amount 改为识别金额；刷新/执行恢复复用同一份准备结果。
-     * 插件由派发服务在事务外调用，本方法拥有自己的数据库事务，锁顺序与生命周期一致。
-     */
-    private function prepareReceipt(string $payNo, string $channelId): PayOrder
+    /** 插件在核心提供的通道锁内分配识别值，重入只使用原单快照。 */
+    private function prepareReceipt(PaymentRequest $order, PaymentOrderInterface $access): array
     {
-        $observed = $this->orders->find($payNo) ?? throw new RuntimeException('收款支付单不存在');
-        return Db::transaction(function () use ($observed, $payNo, $channelId): PayOrder {
-            $biz = $this->businessOrders->lock($observed['biz_no']);
-            $pay = $this->orders->lock($payNo);
-            // 同一通道跨应用、跨配置版本使用同一行锁；不反向锁其他订单。
-            $this->channels->lock($pay['channel_id']);
-            if ($pay['channel_id'] !== $channelId || $pay['biz_no'] !== $biz['biz_no']) {
-                throw new LogicException('插件与支付单通道不一致');
-            }
-            $ext = $pay['ext_json'] ?? [];
-            if ($this->receiptMeta($ext) !== null) {
-                return $pay;
-            }
-            $now = $this->clock->now()->format('Y-m-d H:i:s');
-            if (
-                !in_array(
-                    (int) $pay['status'],
-                    [TradeConstant::ORDER_STATUS_CREATED, TradeConstant::ORDER_STATUS_PAYING],
-                    true,
-                ) ||
-                $pay['expire_at'] <= $now
-            ) {
-                throw new BusinessException(
-                    '支付单不能继续准备收款',
-                    ApiResponseConstant::CONFLICT,
-                );
-            }
+        $prepared = $access->prepare(function (iterable $pending, DateTimeImmutable $now) use ($order): array {
             $expiresAt = min(
-                $pay['expire_at'],
-                $this->clock
-                    ->now()
+                $order->expireAt,
+                $now
                     ->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')
                     ->format('Y-m-d H:i:s'),
             );
-            $original = (int) $biz['order_amount'];
-            Money::assertRange($original);
+            $original = $order->orderAmount;
             $mode = $this->getConfig('receipt_match_mode', 'amount');
-            if ($original < 1 || !in_array($mode, ['amount', 'remark'], true)) {
+            if (!in_array($mode, ['amount', 'remark'], true)) {
                 throw new BusinessException(
-                    '收款金额或匹配方式无效',
+                    '收款匹配方式无效',
                     ApiResponseConstant::VALIDATION_FAILED,
                 );
             }
             $amounts = [];
             $amountMode = [];
             $remarks = [];
-            foreach ($this->orders->channelPending($pay['channel_id'], $payNo, $now) as $other) {
-                $meta = $this->receiptMeta($other['ext_json'] ?? []);
-                if ($meta === null) {
-                    continue;
-                }
-                $amounts[$meta['receipt_amount']] = true;
-                if ($meta['match_mode'] === 'amount') {
-                    $amountMode[$meta['receipt_amount']] = true;
+            foreach ($pending as $other) {
+                // 同通道其他实现只公开占用金额，不能解释其私有字段。
+                $meta = $this->receiptMeta($other);
+                $amounts[$other['pay_amount']] = true;
+                if ($meta === null || $meta['match_mode'] === 'amount') {
+                    $amountMode[$other['pay_amount']] = true;
                 } else {
                     $remarks[$meta['remark']] = true;
                 }
@@ -286,54 +246,40 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
                     );
                 }
             }
-            $ext['personal_receipt'] = array_replace($ext['personal_receipt'] ?? [], [
-                'original_amount' => $original,
-                'receipt_amount' => $amount,
-                'match_mode' => $mode,
-                'remark' => $remark,
-            ]);
-            $this->orders->saveReceiptContext($payNo, $amount, $ext, $expiresAt, $now);
-            $this->businessOrders->shortenExpiry($biz['biz_no'], $expiresAt);
-            return $this->orders->find($payNo) ??
-                throw new RuntimeException('收款准备结果不可读取');
+            return [
+                'pay_amount' => $amount,
+                'expire_at' => $expiresAt,
+                'plugin_data' => ['match_mode' => $mode, 'remark' => $remark],
+            ];
         });
+        return $this->receiptMeta([
+            'order_amount' => $order->orderAmount,
+            'pay_amount' => $prepared['pay_amount'],
+            'plugin_data' => $prepared['plugin_data'],
+        ]) ?? throw new RuntimeException('收款准备快照缺失');
     }
 
-    /**
-     * 本插件自己的准备快照；无识别字段表示尚未准备，部分字段缺失不能重新分配。
-     * @param array<string,mixed> $extension 已按订单定位取得的扩展数据。
-     * @return array{original_amount:int,receipt_amount:int,match_mode:string,remark:?string}|null
-     */
-    private function receiptMeta(array $extension): ?array
+    /** 金额取标准快照，识别方式及备注由插件解释。 */
+    private function receiptMeta(array $pay): ?array
     {
-        $meta = $extension['personal_receipt'] ?? [];
-        if (!is_array($meta)) {
-            throw new RuntimeException('收款准备快照无效');
-        }
-        if (
-            array_intersect(
-                ['original_amount', 'receipt_amount', 'match_mode', 'remark'],
-                array_keys($meta),
-            ) === []
-        ) {
+        if ($pay['plugin_data'] === []) {
             return null;
         }
+        $meta = [
+            'order_amount' => $pay['order_amount'],
+            'pay_amount' => $pay['pay_amount'],
+        ] + $pay['plugin_data'];
         if (
-            !is_int($meta['original_amount'] ?? null) ||
-            !is_int($meta['receipt_amount'] ?? null) ||
-            $meta['original_amount'] < 1 ||
-            $meta['receipt_amount'] < $meta['original_amount'] ||
             !in_array($meta['match_mode'] ?? null, ['amount', 'remark'], true) ||
             !array_key_exists('remark', $meta) ||
             ($meta['match_mode'] === 'remark' &&
                 (!is_string($meta['remark']) ||
                     !preg_match('/^[0-9]{4}$/D', $meta['remark']) ||
-                    $meta['receipt_amount'] !== $meta['original_amount'])) ||
+                    $meta['pay_amount'] !== $meta['order_amount'])) ||
             ($meta['match_mode'] === 'amount' && $meta['remark'] !== null)
         ) {
             throw new RuntimeException('收款准备快照不完整');
         }
-        Money::assertRange($meta['receipt_amount']);
         return $meta;
     }
 
@@ -341,7 +287,7 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
      * 当前通道整批匹配；复用本轮调度的候选快照，已消费记录不重新分配。
      * 付款在原窗口内但响应迟到仍可定位；最终状态和幂等由生命周期锁内复核。
      */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
         if ($payload instanceof Request) {
             throw new UnsupportedPaymentOperationException();
@@ -374,21 +320,21 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
             $byChannel = [];
             foreach ($orders as $pay) {
                 if (
-                    ($pay['ext_json']['payment_context']['pay_type'] ?? null) !==
+                    ($pay['pay_type'] ?? null) !==
                     $record['pay_type']
                 ) {
                     continue;
                 }
                 if (!array_key_exists($pay['pay_no'], $prepared)) {
                     $prepared[$pay['pay_no']] = [
-                        'meta' => $this->receiptMeta($pay['ext_json'] ?? []),
+                        'meta' => $this->receiptMeta($pay),
                         'requested_at' => strtotime($pay['request_at']),
                     ];
                 }
                 $meta = $prepared[$pay['pay_no']]['meta'];
                 if (
                     $meta === null ||
-                    $meta['receipt_amount'] !== $record['amount'] ||
+                    $meta['pay_amount'] !== $record['amount'] ||
                     $pay['request_at'] > $record['paid_at'] ||
                     $record['paid_at'] >= $pay['expire_at'] ||
                     ($meta['match_mode'] === 'remark' && $meta['remark'] !== $record['remark'])
@@ -432,42 +378,19 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
             }
             $meta = $prepared[$pay['pay_no']]['meta'];
             $used[$pay['pay_no']] = true;
-            $results[] = [
-                'status' => 'success',
-                'pay_no' => $pay['pay_no'],
-                'paid_amount' => $meta['original_amount'],
-                'chan_order_no' => $record['trade_no'] ?? $record['event_key'],
-                'chan_trade_no' => $record['trade_no'],
-                'pay_type' => $record['pay_type'],
-                'received_amount' => $record['amount'],
-                'paid_at' => $record['paid_at'] ?? $context['received_at'],
-                'event_key' => $record['event_key'],
-                'raw' => $record['raw'],
-            ];
+            $results[] = new PaymentConfirmation(
+                payNo: $pay['pay_no'],
+                orderAmount: $meta['order_amount'],
+                channelOrderNo: $record['trade_no'] ?? $record['event_key'],
+                channelTradeNo: $record['trade_no'],
+                payType: $record['pay_type'],
+                receivedAmount: $record['amount'],
+                paidAt: $record['paid_at'] ?? $context['received_at'],
+                eventKey: $record['event_key'],
+                raw: $record['raw'],
+            );
         }
         return $results;
-    }
-
-    public function notifySuccess(): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    public function notifyFail(string $message): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
-    /** 监听来源不调用上游订单查询；到账仍经通知或采集确认，不以本地材料证明成功。 */
-    public function query(array $order): array
-    {
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => $order['chan_order_no'] ?? null,
-            'chan_trade_no' => $order['chan_trade_no'] ?? null,
-        ];
     }
 
     /** 静态码没有上游订单可撤销；结果仅供服务结束本地等待。 */
@@ -480,12 +403,6 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
         ];
     }
 
-    /** 码牌监听没有原路退款接口，人工退款不伪造成插件退款成功。 */
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-
     /** @var array<string,true> 本实例已处理的登录账号，防止同一轮正式查单后重复保活。 */
     private array $queriedAccounts = [];
 
@@ -494,11 +411,16 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
     {
         $orders = array_filter(
             $orders,
-            fn(array $pay): bool => $this->receiptMeta($pay['ext_json'] ?? []) !== null,
+            fn(array $pay): bool => $this->receiptMeta($pay) !== null,
         );
         $this->queriedAccounts = [];
         $active = array_fill_keys(array_column($orders, 'channel_revision_id'), true);
-        $channels = array_intersect_key($channels, $active);
+        // 同范围内的异常版本必须随批报告。只保留至少有一笔正常候选的查询范围。
+        $channels = array_filter(
+            $channels,
+            static fn(array $channel, int|string $id): bool => isset($active[$id]) || !empty($channel['orders_blocked']),
+            ARRAY_FILTER_USE_BOTH,
+        );
         $store = $this->cache->store('receipt');
         $last = $store->get('shouqianba.rotation');
         $next = $last;
@@ -507,6 +429,13 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
             foreach ($groups as $key => $group) {
                 if ($this->clock->now() >= $deadline) {
                     break;
+                }
+                $group = array_filter(
+                    $group,
+                    static fn(array $scope): bool => array_intersect_key($scope['channels'], $active) !== [],
+                );
+                if ($group === []) {
+                    continue;
                 }
                 $result = $this->runAccount($key, $group, $orders, $deadline, false);
                 if ($result !== null) {
@@ -844,14 +773,14 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
             if ($terminal !== '' && !in_array($terminal, $terminals, true)) {
                 continue;
             }
-            $amount = $row['original_amount'] ?? null;
+            $amount = $row['order_amount'] ?? null;
             if (
                 (!is_int($amount) && !is_string($amount)) ||
                 !preg_match('/^[1-9][0-9]{0,8}$/D', (string) $amount)
             ) {
                 throw new ReceiptCollectionException('protocol_error', null, [
                     'stage' => '解析流水',
-                    'message' => '收钱吧流水的 original_amount 金额字段无效',
+                    'message' => '收钱吧流水的 order_amount 金额字段无效',
                 ]);
             }
             Money::assertRange((int) $amount);

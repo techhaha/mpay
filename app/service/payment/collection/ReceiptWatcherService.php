@@ -5,6 +5,7 @@ namespace app\service\payment\collection;
 
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\util\Clock;
+use app\common\util\Money;
 use app\common\util\SafeLogger;
 use app\exception\ReceiptCollectionException;
 use app\model\payment\PaymentChannelRevision;
@@ -15,6 +16,7 @@ use app\service\payment\plugin\PaymentPluginFactoryService;
 use app\service\payment\receipt\PayOrderCallbackService;
 use app\service\system\config\ProxyConfigService;
 use app\service\system\runtime\RuntimeStatusService;
+use InvalidArgumentException;
 use PDOException;
 use RuntimeException;
 use think\Cache;
@@ -124,8 +126,18 @@ final class ReceiptWatcherService
                         ) {
                             throw new UnexpectedValueException('采集批次结构无效');
                         }
+                        // 同一查询范围可覆盖多个版本。不能剔除坏单后让剩余候选“唯一命中”。
+                        $error = $batch['error'];
+                        if ($error === null && in_array(true, array_column($covered, 'orders_blocked'), true)) {
+                            $error = [
+                                'reason' => 'protocol_error',
+                                'source' => 'system',
+                                'stage' => '订单金额核对',
+                                'message' => '查询范围内存在金额异常的订单，本批未参与匹配，请核对技术日志。',
+                            ];
+                        }
                         $matched = 0;
-                        if ($batch['error'] === null) {
+                        if ($error === null) {
                             $selected = array_filter(
                                 $orders,
                                 static fn(array $pay): bool => isset(
@@ -150,7 +162,7 @@ final class ReceiptWatcherService
                         $this->activity(
                             $code,
                             $covered,
-                            $batch['error'],
+                            $error,
                             false,
                             $matched,
                             $batch['limit_reached'],
@@ -246,15 +258,18 @@ final class ReceiptWatcherService
                 if (++$scanned > $maximum) {
                     throw new ReceiptCollectionException('capacity_exceeded');
                 }
-                // 原单扩展原样交插件解释；采集器不推断任何插件的准备字段或匹配方式。
+                // 保留所有原单的版本归属，跨页收齐后再按版本隔离，避免漏掉同一账号的候选。
                 $orders[$pay['pay_no']] = [
                     'id' => $pay['id'],
                     'pay_no' => $pay['pay_no'],
                     'channel_id' => $pay['channel_id'],
                     'channel_revision_id' => $pay['channel_revision_id'],
-                    'pay_type' => $pay['ext_json']['payment_context']['pay_type'],
+                    'pay_type' => $pay['pay_type'],
+                    'channel_order_no' => $pay['channel_order_no'],
+                    'expected_trade_no' => $pay['expected_trade_no'],
                     'pay_amount' => (int) $pay['pay_amount'],
-                    'ext_json' => $pay['ext_json'] ?? [],
+                    'order_amount' => (int) $pay['order_amount'],
+                    'plugin_data' => $pay['plugin_json'] ?? [],
                     'request_at' => $pay['request_at'],
                     'expire_at' => $pay['expire_at'],
                     'created_at' => $pay['created_at'],
@@ -268,11 +283,22 @@ final class ReceiptWatcherService
             $ids[] = $channel['current_revision_id'];
         }
         $versions = $this->channels->revisionsForIds($ids);
+        $blocked = [];
         foreach ($orders as $pay) {
-            $revision = $versions[$pay['channel_revision_id']] ?? null;
+            $id = $pay['channel_revision_id'];
+            $revision = $versions[$id] ?? null;
             if ($revision === null || $revision['channel_id'] !== $pay['channel_id']) {
                 throw new RuntimeException('订单通道快照缺失或归属不一致');
             }
+            try {
+                Money::assertPaymentAmounts($pay['order_amount'], $pay['pay_amount']);
+            } catch (InvalidArgumentException) {
+                // 每个异常版本只记一笔定位信息，不记录金额、配置或流水原文。
+                $blocked[$id] ??= $pay['pay_no'];
+            }
+        }
+        if ($blocked !== []) {
+            $orders = array_filter($orders, static fn(array $pay): bool => !isset($blocked[$pay['channel_revision_id']]));
         }
         foreach ($enabled as $channel) {
             $revision = $versions[$channel['current_revision_id']] ?? null;
@@ -292,7 +318,16 @@ final class ReceiptWatcherService
                 throw new RuntimeException('插件通道快照归属错误');
             }
             $configuration = $current[$revision['api_config_id']] ?? null;
+            if (isset($blocked[$id])) {
+                $this->logger->record('receipt.invalid_order', [
+                    'plugin_code' => $code,
+                    'channel_id' => $revision['channel_id'],
+                    'pay_no' => $blocked[$id],
+                    'reason_code' => 'invalid_order_amount',
+                ], 'warning');
+            }
             $channels[$id] = [
+                'orders_blocked' => isset($blocked[$id]),
                 'channel_id' => $revision['channel_id'],
                 'api_config_id' => $revision['api_config_id'],
                 'config_version' => $revision['config_version'],

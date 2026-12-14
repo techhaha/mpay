@@ -3,23 +3,21 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use DateTimeImmutable;
+use RuntimeException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
-use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
 use app\common\interface\PaymentInterface;
+use app\common\interface\PaymentOrderInterface;
 use app\common\sdk\bank\BankReceiptMessage;
 use app\common\util\Clock;
 use app\common\util\Money;
 use app\common\validation\SmsForwarderValidator;
 use app\exception\BusinessException;
 use app\exception\UnsupportedPaymentOperationException;
-use app\model\payment\PayOrder;
-use app\repository\payment\config\PaymentChannelRepository;
-use app\repository\payment\trade\BizOrderRepository;
-use app\repository\payment\trade\PayOrderRepository;
-use LogicException;
-use RuntimeException;
-use think\facade\Db;
 use think\Request;
 use think\Response;
 
@@ -98,30 +96,28 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
     ];
 
     public function __construct(
-        private readonly PayOrderRepository $orders,
-        private readonly BizOrderRepository $businessOrders,
-        private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
         private readonly SmsForwarderValidator $notificationValidator,
         private readonly BankReceiptMessage $messages,
     ) {}
 
+    public function requiresReceipt(): bool
+    {
+        return true;
+    }
+
     /** 只生成公开转账资料；识别金额及期限复用原单事实，不输出密钥或完整配置。 */
-    public function pay(array $order): array
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
     {
         $accountName = trim($this->getConfig('account_name'));
         $cardNumber = $this->configuredCardNumber();
-        $this->prepareReceipt($order['pay_no'], $order['channel_id']);
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => null,
-            'chan_trade_no' => null,
-            'pay_type' => $order['pay_type_code'],
-            'pay_product' => 'bank_transfer',
-            'pay_action' => 'display_bank_account',
-            'presentation' => [
+        $this->prepareReceipt($order, $access);
+        return PaymentResult::pending(
+            $order->payNo,
+            $order->payType,
+            'bank_transfer',
+            'display_bank_account',
+            [
                 'pay_page' => 'page',
                 'pay_params' => [
                     '_page' => 'bankTransfer',
@@ -130,53 +126,17 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
                     'card_number' => $cardNumber,
                 ],
             ],
-        ];
+        );
     }
 
-    /** 在 Biz → Pay → Channel 锁内分配通道内唯一金额；完整快照直接复用，损坏时拒绝重分配。 */
-    private function prepareReceipt(string $payNo, string $channelId): void
+    /** 插件在核心提供的通道锁内分配识别值，重入只使用原单快照。 */
+    private function prepareReceipt(PaymentRequest $order, PaymentOrderInterface $access): void
     {
-        $observed = $this->orders->find($payNo) ?? throw new RuntimeException('收款支付单不存在');
-        Db::transaction(function () use ($observed, $payNo, $channelId): void {
-            $biz = $this->businessOrders->lock($observed['biz_no']);
-            $pay = $this->orders->lock($payNo);
-            $this->channels->lock($pay['channel_id']);
-            if ($pay['channel_id'] !== $channelId || $pay['biz_no'] !== $biz['biz_no']) {
-                throw new LogicException('银行卡插件与支付单通道不一致');
-            }
-            $meta = $this->receiptMeta($pay['ext_json'] ?? []);
-            if ($meta !== null) {
-                return;
-            }
-            $now = $this->clock->now();
-            $time = $now->format('Y-m-d H:i:s');
-            if (
-                !in_array(
-                    (int) $pay['status'],
-                    [TradeConstant::ORDER_STATUS_CREATED, TradeConstant::ORDER_STATUS_PAYING],
-                    true,
-                ) ||
-                $pay['expire_at'] <= $time
-            ) {
-                throw new BusinessException(
-                    '支付单不能继续准备收款',
-                    ApiResponseConstant::CONFLICT,
-                );
-            }
-            $original = (int) $biz['order_amount'];
-            Money::assertRange($original);
-            if ($original < 1) {
-                throw new BusinessException(
-                    '付款金额必须大于零',
-                    ApiResponseConstant::VALIDATION_FAILED,
-                );
-            }
+        $access->prepare(function (iterable $pending, DateTimeImmutable $now) use ($order): array {
+            $original = $order->orderAmount;
             $used = [];
-            foreach ($this->orders->channelPending($channelId, $payNo, $time) as $other) {
-                $otherMeta = $this->receiptMeta($other['ext_json'] ?? []);
-                if ($otherMeta !== null) {
-                    $used[$otherMeta['receipt_amount']] = true;
-                }
+            foreach ($pending as $other) {
+                $used[$other['pay_amount']] = true;
             }
             $amount = $original;
             $upper = min(Money::MAX_CENTS, $original + $this->getConfig('amount_offset_max'));
@@ -190,51 +150,36 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
                 );
             }
             $expiresAt = min(
-                $pay['expire_at'],
+                $order->expireAt,
                 $now
                     ->modify('+' . $this->getConfig('receipt_valid_seconds') . ' seconds')
                     ->format('Y-m-d H:i:s'),
             );
-            $extension = $pay['ext_json'] ?? [];
-            // 只补充识别字段，保留建单时冻结的配置/插件版本及测试身份。
-            $extension['personal_receipt'] = array_replace($extension['personal_receipt'] ?? [], [
-                'original_amount' => $original,
-                'receipt_amount' => $amount,
-                'match_mode' => 'amount',
-                'remark' => null,
-            ]);
-            $this->orders->saveReceiptContext($payNo, $amount, $extension, $expiresAt, $time);
-            $this->businessOrders->shortenExpiry($biz['biz_no'], $expiresAt);
+            return [
+                'pay_amount' => $amount,
+                'expire_at' => $expiresAt,
+                'plugin_data' => ['match_mode' => 'amount', 'remark' => null],
+            ];
         });
     }
 
-    /** @return array{original_amount:int,receipt_amount:int,match_mode:string,remark:null}|null */
-    private function receiptMeta(array $extension): ?array
+    /** 金额取标准快照，识别方式及备注由插件解释。 */
+    private function receiptMeta(array $pay): ?array
     {
-        $meta = $extension['personal_receipt'] ?? [];
-        if (!is_array($meta)) {
-            throw new RuntimeException('银行卡识别快照无效');
-        }
-        if (
-            array_intersect(
-                ['original_amount', 'receipt_amount', 'match_mode', 'remark'],
-                array_keys($meta),
-            ) === []
-        ) {
+        if ($pay['plugin_data'] === []) {
             return null;
         }
+        $meta = [
+            'order_amount' => $pay['order_amount'],
+            'pay_amount' => $pay['pay_amount'],
+        ] + $pay['plugin_data'];
         if (
-            !is_int($meta['original_amount'] ?? null) ||
-            $meta['original_amount'] < 1 ||
-            !is_int($meta['receipt_amount'] ?? null) ||
-            $meta['receipt_amount'] < $meta['original_amount'] ||
             ($meta['match_mode'] ?? null) !== 'amount' ||
             !array_key_exists('remark', $meta) ||
             $meta['remark'] !== null
         ) {
             throw new RuntimeException('银行卡识别快照无效');
         }
-        Money::assertRange($meta['receipt_amount']);
         return $meta;
     }
 
@@ -248,9 +193,9 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
      * 四字段认证、银行来源、入账方向及卡尾核对后只返回本通道唯一匹配结果。
      * 仅明确的非入账消息返回 []；入账不匹配或歧义必须报错，不能假装已处理成功。
      */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
-        if (!($payload instanceof Request)) {
+        if (!($payload instanceof Request) || $access === null) {
             throw new UnsupportedPaymentOperationException();
         }
         $receivedAt = $this->clock->now();
@@ -312,11 +257,7 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
                 ),
             )
             ->format('Y-m-d H:i:s');
-        $pay = $this->orders->successfulForEvent(
-            $context['channel_id'],
-            $this->getCode(),
-            $record['event_key'],
-        );
+        $pay = $access->successfulForEvent($record['event_key']);
         if ($pay !== null) {
             if (!$this->matchesReceipt($pay, $record['amount'], $windowStart, $windowEnd)) {
                 throw new BusinessException(
@@ -327,12 +268,9 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
         } else {
             $matches = [];
             foreach (
-                $this->orders->receiptCandidates(
-                    $context['channel_id'],
-                    $this->getCode(),
+                $access->receiptCandidates(
                     $record['amount'],
                     $windowStart,
-                    $receivedAt->format('Y-m-d H:i:s'),
                     $windowEnd,
                 )
                 as $candidate
@@ -355,46 +293,33 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
             $pay = $matches[0];
         }
         return [
-            [
-                'status' => 'success',
-                'pay_no' => $pay['pay_no'],
-                'paid_amount' => $pay->originalAmount(),
-                'chan_order_no' => $pay['channel_order_no'] ?? $record['event_key'],
-                'chan_trade_no' => null,
-                'pay_type' => $record['pay_type'],
-                'received_amount' => $record['amount'],
-                'paid_at' => $record['paid_at'] ?? ($pay['paid_at'] ?? $context['received_at']),
-                'event_key' => $record['event_key'],
-                'raw' => $payload->post(),
-            ],
+            new PaymentConfirmation(
+                payNo: $pay['pay_no'],
+                orderAmount: $pay['order_amount'],
+                channelOrderNo: $pay['channel_order_no'] ?? $record['event_key'],
+                channelTradeNo: null,
+                payType: $record['pay_type'],
+                receivedAmount: $record['amount'],
+                paidAt: $record['paid_at'] ?? ($pay['paid_at'] ?? $context['received_at']),
+                eventKey: $record['event_key'],
+                raw: $payload->post(),
+            ),
         ];
     }
 
     /** 原单窗口与识别金额同时成立才匹配；不按当前通道参数重新计算原单金额或期限。 */
     private function matchesReceipt(
-        PayOrder $pay,
+        array $pay,
         int $amount,
         string $windowStart,
         string $windowEnd,
     ): bool {
-        $meta = $this->receiptMeta($pay['ext_json'] ?? []);
+        $meta = $this->receiptMeta($pay);
         return $meta !== null &&
-            $meta['receipt_amount'] === $amount &&
+            $meta['pay_amount'] === $amount &&
             $pay['request_at'] !== null &&
             $pay['request_at'] <= $windowEnd &&
             $pay['expire_at'] > $windowStart;
-    }
-
-    /** 银行公众号监听没有上游查单接口；到账只能由通知或管理员核实。 */
-    public function query(array $order): array
-    {
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => $order['chan_order_no'] ?? null,
-            'chan_trade_no' => $order['chan_trade_no'] ?? null,
-        ];
     }
 
     /** 本地关闭不能使银行账号失去转账能力，状态变更仍由生命周期完成。 */
@@ -405,11 +330,6 @@ final class IcbcReceiptPayment extends BasePayment implements PaymentInterface
             'pay_no' => $order['pay_no'],
             'close_semantics' => 'local_only',
         ];
-    }
-
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
     }
 
     public function notifySuccess(): string|Response

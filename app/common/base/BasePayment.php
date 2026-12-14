@@ -3,9 +3,13 @@ declare(strict_types=1);
 
 namespace app\common\base;
 
+use app\common\dto\payment\RefundRequest;
+use app\common\dto\payment\RefundResult;
 use app\common\interface\PayPluginInterface;
+use app\exception\UnsupportedPaymentOperationException;
+use think\Response;
 
-/** 只复用元信息读取及配置保存；平台请求、订单识别和支付动作由插件实现。 */
+/** 复用元信息、配置和可选动作的默认拒绝。平台交互、识别及应答协议由插件实现。 */
 abstract class BasePayment implements PayPluginInterface
 {
     /** @var array<string,mixed> 插件类声明的元信息，不保存运行时状态。 */
@@ -52,5 +56,32 @@ abstract class BasePayment implements PayPluginInterface
     public function getConfigSchema(): array
     {
         return $this->paymentInfo['config_schema'];
+    }
+
+    /** 未接入平台查单时不能用本地付款材料推断上游状态。 */
+    public function query(array $order): array
+    {
+        throw new UnsupportedPaymentOperationException();
+    }
+
+    public function close(array $order): array
+    {
+        throw new UnsupportedPaymentOperationException();
+    }
+
+    public function refund(RefundRequest $order): RefundResult
+    {
+        throw new UnsupportedPaymentOperationException();
+    }
+
+    /** 仅接收 HTTP 通知的插件需要实现平台应答。 */
+    public function notifySuccess(): string|Response
+    {
+        throw new UnsupportedPaymentOperationException();
+    }
+
+    public function notifyFail(string $message): string|Response
+    {
+        throw new UnsupportedPaymentOperationException();
     }
 }

@@ -41,7 +41,6 @@ final class SafeLogger
         'source',
         'channel_id',
         'plugin_code',
-        'receipt_flow_id',
         'notify_task_id',
         'reason_code',
         'exception_class',

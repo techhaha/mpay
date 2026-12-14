@@ -45,28 +45,26 @@ final class PaymentStatisticsRepository
             $businessQuery->where('app_id', $appId);
         }
         $business = $businessQuery
-            ->fieldRaw('COUNT(*) AS records, COALESCE(SUM(paid_amount), 0) AS amount')
+            ->fieldRaw('COUNT(*) AS records, COALESCE(SUM(order_amount), 0) AS amount')
             ->find();
-        // 与 PayOrder 金额读取保持同一口径：成功后 pay_amount 已恢复，识别和实收均从插件元数据读取。
-        // 先转 DECIMAL(20,0) 再聚合，避免 JSON 文本参与算术后被 MySQL 隐式转为浮点。
-        // 本查询只统计成功单，生命周期已经把 pay_amount 恢复为业务原金额，无需重复提取快照。
-        $original = 'CAST(pay_amount AS DECIMAL(20,0))';
-        $received =
-            "CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.personal_receipt.notified_amount')), 'null') AS DECIMAL(20,0))";
-        $receipt =
-            "COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.personal_receipt.receipt_amount')), 'null') AS DECIMAL(20,0)), pay_amount)";
-        // 单日成功聚合固定使用状态/付款时间复合索引，避免 5.7 在大量同状态历史下误选状态扫描。
-        $paymentQuery = $this->payments
-            ->where('status', TradeConstant::ORDER_STATUS_SUCCESS)
+        // 一笔支付只关联一张业务单。差额按有符号十进制计算，不从应付或实收倒推原价。
+        $original = 'CAST(b.order_amount AS DECIMAL(20,0))';
+        $received = 'CAST(p.received_amount AS DECIMAL(20,0))';
+        $payable = 'CAST(p.pay_amount AS DECIMAL(20,0))';
+        $paymentQuery = $this->payments->alias('p')
+            ->join('ma_biz_order b', 'b.biz_no=p.biz_no')
+            ->where('p.status', TradeConstant::ORDER_STATUS_SUCCESS)
             ->force('idx_pay_paid')
-            ->where('paid_at', '>=', $from)
-            ->where('paid_at', '<', $until);
-        $this->limitToApp($paymentQuery, $appId);
+            ->where('p.paid_at', '>=', $from)
+            ->where('p.paid_at', '<', $until);
+        if ($appId !== null) {
+            $paymentQuery->where('b.app_id', $appId);
+        }
         $payments = $paymentQuery
             ->fieldRaw(
                 "COUNT(*) AS records, COUNT($received) AS with_amount, COALESCE(SUM($original), 0) AS sum_business_cents,
                 COALESCE(SUM($received), 0) AS sum_received_cents, COALESCE(SUM($received - $original), 0) AS sum_difference_cents,
-                COALESCE(SUM($receipt - $original), 0) AS sum_offset_cents",
+                COALESCE(SUM($payable - $original), 0) AS sum_offset_cents",
             )
             ->find();
         if ($business === null || $payments === null) {
@@ -86,7 +84,7 @@ final class PaymentStatisticsRepository
         ];
     }
 
-    /** 支付与通知通过业务单归属筛选；不根据商品名称区分统计。 */
+    /** 通知通过业务单归属筛选；不根据商品名称区分统计。 */
     private function limitToApp(Query $query, ?string $appId): void
     {
         // 全部应用无需归属子查询；业务写入已保证支付/通知所属订单存在。

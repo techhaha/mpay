@@ -3,18 +3,22 @@ declare(strict_types=1);
 
 namespace app\service\payment\order;
 
+use DateTimeImmutable;
+use InvalidArgumentException;
+use PDOException;
+use RuntimeException;
+use UnexpectedValueException;
 use app\common\base\BaseService;
 use app\common\constant\ApiResponseConstant;
 use app\common\constant\NotifyConstant;
 use app\common\constant\PaymentResultCode as Result;
 use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
 use app\common\util\Clock;
 use app\exception\BusinessException;
 use app\model\payment\BizOrder;
 use app\model\payment\PayOrder;
-use app\model\payment\ReceiptFlow;
 use app\repository\payment\notify\NotifyTaskRepository;
-use app\repository\payment\receipt\ReceiptFlowRepository;
 use app\repository\payment\receipt\ReceiptScopeRepository;
 use app\repository\payment\trade\BizOrderRepository;
 use app\repository\payment\trade\PayCallbackLogRepository;
@@ -24,10 +28,7 @@ use app\repository\system\AdminUserRepository;
 use app\service\payment\notify\NotifyService;
 use app\service\payment\receipt\ChannelNotifyContext;
 use app\service\payment\receipt\ReceiptEvent;
-use DateTimeImmutable;
-use InvalidArgumentException;
-use RuntimeException;
-use UnexpectedValueException;
+use think\db\exception\PDOException as DatabaseException;
 
 /**
  * 交易状态推进的统一事务入口；可信确认、业务同步、流水消费和通知责任一起提交。
@@ -39,7 +40,6 @@ final class PayOrderLifecycleService extends BaseService
         private readonly BizOrderRepository $bizOrders,
         private readonly PayOrderRepository $payOrders,
         private readonly ReceiptScopeRepository $scopes,
-        private readonly ReceiptFlowRepository $flows,
         private readonly NotifyService $notifications,
         private readonly NotifyTaskRepository $tasks,
         private readonly PayCallbackLogRepository $logs,
@@ -50,7 +50,7 @@ final class PayOrderLifecycleService extends BaseService
 
     /**
      * 人工确认与自动确认共用相同业务/通知不变量，但证据来自已复核密码的管理员判断。
-     * 不生成虚构流水，只保存管理员核实依据；以后收到同一真实收款时可补齐唯一自动流水。
+     * 人工确认保留管理员核实的实收、时间与交易号，后续仅同一真实交易可以补充事件凭证。
      *
      * @throws BusinessException 旧会话、证据冲突、金额不足或时间不合理，不能覆盖原成功事实。
      */
@@ -64,7 +64,7 @@ final class PayOrderLifecycleService extends BaseService
         $target =
             $this->payOrders->find($payNo) ??
             throw new BusinessException('支付单不存在', ApiResponseConstant::NOT_FOUND);
-        return $this->transaction(function () use (
+        $operation = function () use (
             $target,
             $payNo,
             $actor,
@@ -104,10 +104,7 @@ final class PayOrderLifecycleService extends BaseService
                     ApiResponseConstant::VALIDATION_FAILED,
                 );
             }
-            if (
-                $pay['channel_trade_no'] !== null &&
-                $pay['channel_trade_no'] !== $evidence->platformTradeNo
-            ) {
+            if (!$this->matchesTradeNo($pay, $evidence->platformTradeNo)) {
                 throw new BusinessException(
                     '人工证据与已有真实渠道引用冲突',
                     ApiResponseConstant::CONFLICT,
@@ -153,20 +150,19 @@ final class PayOrderLifecycleService extends BaseService
             ) {
                 throw new RuntimeException('未知支付状态');
             }
-            $changes =
-                [
-                    'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                    'confirmation_source' => TradeConstant::CONFIRMATION_MANUAL,
-                    'paid_at' => $proof['paid_at'],
-                    'channel_trade_no' => $evidence->platformTradeNo,
-                ] + $this->receiptAmountChanges($pay, $evidence->receivedAmount, null);
+            $changes = [
+                'status' => TradeConstant::ORDER_STATUS_SUCCESS,
+                'confirmation_source' => TradeConstant::CONFIRMATION_MANUAL,
+                'paid_at' => $proof['paid_at'],
+                'channel_trade_no' => $evidence->platformTradeNo,
+                'received_amount' => $evidence->receivedAmount,
+            ];
             $this->payOrders->saveLifecycle($payNo, $before, $changes, $time);
             $this->bizOrders->saveLifecycle(
                 $biz['biz_no'],
                 (int) $biz['status'],
                 [
                     'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                    'paid_amount' => (int) $biz['order_amount'],
                     'paid_at' => $proof['paid_at'],
                 ],
                 $time,
@@ -193,7 +189,8 @@ final class PayOrderLifecycleService extends BaseService
                 $proof,
             );
             return $confirmedPay;
-        });
+        };
+        return $this->confirmTransaction($target, null, $evidence->platformTradeNo, $operation);
     }
 
     /**
@@ -282,11 +279,16 @@ final class PayOrderLifecycleService extends BaseService
      * 在调用插件前保存执行身份和等待状态；重复请求在租约内复用，不能并发重调 pay。
      * 中断后由普通请求在租约到期后重新准备；沿用原支付单、配置和付款窗口。
      *
-     * @param int $leaseSeconds 执行认领期限，秒；不是付款有效期。
-     * @return array{execute:bool,token:?string,pay:PayOrder} execute=false 时 token 为 null，不授予调用权。
+     * @param int $leaseSeconds 执行认领期限（秒），独立于付款有效期。
+     * @param bool $requiresReceipt 首次认领写入，后续沿用该笔订单已冻结的确认要求。
+     * @return array{execute:bool,token:?string,pay:PayOrder,retry?:bool} execute=false 时 token 为 null，不授予调用权。
      */
-    public function beginExecution(string $payNo, int $leaseSeconds, string $requestId): array
-    {
+    public function beginExecution(
+        string $payNo,
+        int $leaseSeconds,
+        string $requestId,
+        bool $requiresReceipt,
+    ): array {
         if ($leaseSeconds < 5 || $leaseSeconds > 300) {
             throw new InvalidArgumentException('支付执行认领期限越界');
         }
@@ -296,6 +298,7 @@ final class PayOrderLifecycleService extends BaseService
             $payNo,
             $leaseSeconds,
             $requestId,
+            $requiresReceipt,
         ): array {
             $biz = $this->bizOrders->lock($target['biz_no']);
             $pay = $this->payOrders->lock($payNo);
@@ -323,7 +326,7 @@ final class PayOrderLifecycleService extends BaseService
             }
             $time = $now->format('Y-m-d H:i:s');
             $extension = $pay['ext_json'] ?? [];
-            $execution = $extension['payment_context']['execution'] ?? null;
+            $execution = $extension['execution'] ?? null;
             if ($execution !== null) {
                 if (!is_array($execution) || !is_string($execution['lease_until'] ?? null)) {
                     throw new RuntimeException('原支付执行记录无效');
@@ -343,8 +346,12 @@ final class PayOrderLifecycleService extends BaseService
             ) {
                 throw new RuntimeException('已有支付执行缺少原认领上下文');
             }
+            // 重入使用首次冻结的要求。缺失时不能把旧执行降级为普通平台确认。
+            if ($pay['request_at'] !== null && $pay['requires_receipt'] === null) {
+                throw new RuntimeException('原支付单缺少确认要求');
+            }
             $token = bin2hex(random_bytes(16));
-            $extension['payment_context']['execution'] = [
+            $extension['execution'] = [
                 'token' => $token,
                 'phase' => 'claimed',
                 'lease_until' => $now
@@ -358,6 +365,7 @@ final class PayOrderLifecycleService extends BaseService
                 [
                     'status' => TradeConstant::ORDER_STATUS_PAYING,
                     'request_at' => $pay['request_at'] ?? $time,
+                    'requires_receipt' => $pay['requires_receipt'] ?? (int) $requiresReceipt,
                     'ext_json' => json_encode(
                         $extension,
                         JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE,
@@ -383,6 +391,7 @@ final class PayOrderLifecycleService extends BaseService
             );
             return [
                 'execute' => true,
+                'retry' => $execution !== null,
                 'token' => $token,
                 'pay' =>
                     $this->payOrders->find($payNo) ??
@@ -396,6 +405,8 @@ final class PayOrderLifecycleService extends BaseService
      * uncertain 保持 PAYING；rejected 仅由派发边界捕获确定拒绝后传入，异常文案不进入快照。
      *
      * @param string $outcome presented/uncertain/rejected 三种已分类的执行结果。
+     * @param string|null $channelOrderNo 已通过 PaymentResult 校验的平台订单号。
+     * @param string|null $channelTradeNo 可选稳定交易号，确认时必须由到账证据再次提供。
      * @param array{pay_page:string,pay_type:string,pay_product:string,pay_action:string,pay_params:array<string,mixed>}|null $presentation 派发入口已完成通用结构校验；只有 presented 允许并要求公开材料。
      * @return PayOrder 当前持久状态；不能直接用插件结果构造 HTTP 支付成功。
      */
@@ -406,11 +417,12 @@ final class PayOrderLifecycleService extends BaseService
         ?array $presentation,
         string $requestId,
         ?string $channelOrderNo = null,
+        ?string $channelTradeNo = null,
     ): PayOrder {
         if (
             !in_array($outcome, ['presented', 'uncertain', 'rejected'], true) ||
             ($outcome === 'presented') !== ($presentation !== null) ||
-            ($channelOrderNo !== null && ($channelOrderNo === '' || strlen($channelOrderNo) > 128))
+            ($outcome !== 'presented' && ($channelOrderNo !== null || $channelTradeNo !== null))
         ) {
             throw new InvalidArgumentException('支付执行回写合同不一致');
         }
@@ -423,6 +435,7 @@ final class PayOrderLifecycleService extends BaseService
             $presentation,
             $requestId,
             $channelOrderNo,
+            $channelTradeNo,
         ): PayOrder {
             $biz = $this->bizOrders->lock($target['biz_no']);
             $pay = $this->payOrders->lock($payNo);
@@ -435,7 +448,7 @@ final class PayOrderLifecycleService extends BaseService
             }
             $before = (int) $pay['status'];
             $extension = $pay['ext_json'] ?? [];
-            $execution = $extension['payment_context']['execution'] ?? [];
+            $execution = $extension['execution'] ?? [];
             if (
                 !is_string($execution['token'] ?? null) ||
                 !hash_equals($execution['token'], $token)
@@ -479,13 +492,20 @@ final class PayOrderLifecycleService extends BaseService
                 );
                 return $pay;
             }
-            $extension['payment_context']['execution']['phase'] = $outcome;
-            if ($presentation !== null) {
-                $extension['presentation'] = $presentation;
+            $extension['execution']['phase'] = $outcome;
+            // 待付引用不占用真实流水唯一索引，也不作为已收款证据返回给商户。
+            if ($channelTradeNo !== null) {
+                $extension['execution']['expected_trade_no'] = $channelTradeNo;
             }
             $changes = [
                 'ext_json' => json_encode($extension, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
             ];
+            if ($presentation !== null) {
+                $changes['presentation_json'] = json_encode(
+                    $presentation,
+                    JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE,
+                );
+            }
             if ($channelOrderNo !== null) {
                 if (
                     $pay['channel_order_no'] !== null &&
@@ -524,37 +544,35 @@ final class PayOrderLifecycleService extends BaseService
     }
 
     /**
-     * 插件已逐条定位订单；按 Biz → Pay → Scope → Flow 锁序复核后才写最终流水。
-     * 流水、订单成功和通知责任同事务提交。无匹配或证据冲突不保存流水，也没有后台补匹配队列。
-     * receivedAt 是 Clock 记录的接收时间，保留原值；状态更新时间在取得锁后另行读取。
+     * 插件定位后按 Biz → Pay → Scope 取锁。其他订单只做普通读取，由唯一键处理跨范围竞争。
+     * 事件身份、双单成功、回调历史和通知责任一起提交，未匹配的流水不入库。
+     * 保留通知上下文中的接收时间，锁内确定最终渠道订单号并读取状态更新时间。
      * @param PayOrder $target 回调入口已读取的目标，仅用于定位锁；交易事实仍取锁内的新读数。
-     * @return array{flow_id:?string,pay_no:?string,matched:bool,reason:string}
+     * @return array{pay_no:?string,matched:bool,reason:string}
      */
     public function confirmReceipt(
         PayOrder $target,
-        ReceiptEvent $event,
-        DateTimeImmutable $receivedAt,
-        string $requestId,
+        PaymentConfirmation $result,
+        ChannelNotifyContext $context,
         array $notification,
     ): array {
         $ignore = static fn(string $reason): array => [
-            'flow_id' => null,
             'pay_no' => null,
             'matched' => false,
             'reason' => $reason,
         ];
-        if ($target['pay_no'] !== $event->payNo) {
+        if ($result->eventKey === null || $target['pay_no'] !== $result->payNo) {
             throw new InvalidArgumentException('到账证据与目标支付单不一致');
         }
-        $received = $receivedAt->format('Y-m-d H:i:s');
+        $received = $context->receivedAt->format('Y-m-d H:i:s');
         // 来源认证由入口和插件完成；最终确认仍必须具有合理时间及事务内的金额、归属证据。
-        if ($event->paidAt > $received) {
+        if ($result->paidAt > $received) {
             return $ignore('insufficient_receipt_evidence');
         }
-        return $this->transactionRetry(function () use (
-            $event,
+        $operation = function () use (
+            $result,
+            $context,
             $received,
-            $requestId,
             $notification,
             $target,
             $ignore,
@@ -566,217 +584,157 @@ final class PayOrderLifecycleService extends BaseService
             $payNo = $pay['pay_no'];
             $time = $this->clock->now()->format('Y-m-d H:i:s');
             if (
-                $pay['receipt_scope_key'] !== $event->scopeKey ||
+                $pay['channel_id'] !== $context->channelId ||
+                $pay['receipt_scope_key'] !== $context->scopeKey ||
                 $scope['pay_type_id'] !== $pay['pay_type_id'] ||
-                ($pay['ext_json']['payment_context']['pay_type'] ?? null) !== $event->payType ||
-                $pay['plugin_code'] !== $event->pluginCode
+                $scope['api_config_id'] !== $context->configurationId ||
+                ($pay['ext_json']['pay_type'] ?? null) !== $result->payType ||
+                $pay['plugin_code'] !== $context->pluginCode
             ) {
                 return $ignore('receipt_context_mismatch');
             }
+            // 受理号可能刚由下单请求写入。每次事务（含重试）都以锁内原单补缺，摘要和写入共用同一编号。
+            $event = new ReceiptEvent(
+                $context->scopeKey,
+                $context->configurationVersion,
+                $result->payType,
+                $result->eventKey,
+                $result->receivedAmount,
+                $result->paidAt,
+                $result->channelTradeNo,
+                $result->orderReference($pay['channel_order_no']),
+                $context->pluginCode,
+                $context->pluginVersion,
+                $context->configurationId,
+                $payNo,
+                $result->orderAmount,
+            );
             if (
-                $pay['channel_order_no'] !== null &&
-                $pay['channel_order_no'] !== $event->channelOrderNo
+                ($pay['channel_order_no'] !== null && $pay['channel_order_no'] !== $event->channelOrderNo) ||
+                !$this->matchesTradeNo($pay, $event->platformTradeNo)
             ) {
                 return $ignore('channel_reference_conflict');
             }
-            if ($event->platformTradeNo !== null) {
-                $consumed = $this->flows->lockByTrade($event->pluginCode, $event->platformTradeNo);
-                if ($consumed !== null && $consumed['pay_no'] !== $payNo) {
-                    return $ignore('platform_trade_already_consumed');
-                }
+            if ($event->orderAmount !== (int) $biz['order_amount']) {
+                return $ignore('receipt_value_mismatch');
             }
-            $existing = $this->flows->lockByEvent($event->pluginCode, $event->eventKey);
-            if ($existing !== null) {
-                if (!hash_equals($existing['payload_digest'], $event->digest())) {
+            // 本单重报先核对稳定摘要。事件键改变时，仅同一非空真实交易号可证明是同一笔。
+            $before = (int) $pay['status'];
+            $confirmed = $before === TradeConstant::ORDER_STATUS_SUCCESS;
+            $digest = $event->digest();
+            if ($pay['event_key'] === $event->eventKey) {
+                if (!hash_equals($pay['receipt_digest'], $digest) ||
+                    $pay->receivedAmount() !== $event->receivedAmount ||
+                    $pay['channel_trade_no'] !== $event->platformTradeNo) {
                     return $ignore('event_content_conflict');
                 }
-                if ($existing['pay_no'] !== $payNo) {
+                $this->assertNotification($biz, $pay);
+                return $this->recordReceipt($pay, Result::CONFIRMATION_REPLAYED, $notification);
+            }
+            // 取范围锁后再读已提交归属；绝不反向锁住另一张支付单。
+            foreach ($this->payOrders->consumedReceipts(
+                $event->pluginCode,
+                [$event->eventKey],
+                $event->platformTradeNo === null ? [] : [$event->platformTradeNo],
+            ) as $owner) {
+                if ($owner['pay_no'] !== $payNo) {
                     return $ignore('platform_trade_already_consumed');
                 }
-                if (
-                    (int) $pay['status'] !== TradeConstant::ORDER_STATUS_SUCCESS ||
-                    $pay['receipt_flow_id'] !== $existing['id']
-                ) {
-                    throw new RuntimeException('流水与成功订单关联不一致');
-                }
-                $this->assertNotification($biz, $pay);
-                return $this->recordReceipt(
-                    $existing,
-                    $requestId,
-                    Result::CONFIRMATION_REPLAYED,
-                    $notification,
-                );
             }
-            if (
-                $event->platformTradeNo !== null &&
-                $this->payOrders->hasSuccessfulTrade(
-                    $event->pluginCode,
-                    $event->platformTradeNo,
-                    $payNo,
-                )
-            ) {
-                return $ignore('platform_trade_already_consumed');
-            }
-            $before = (int) $pay['status'];
-            if ($before === TradeConstant::ORDER_STATUS_SUCCESS) {
-                // 不同消息键报告同一收款时沿用原流水，不新增重复记录，也不再次生成通知。
-                if (
+            if ($confirmed) {
+                if ($event->platformTradeNo === null ||
                     $pay['channel_trade_no'] !== $event->platformTradeNo ||
-                    $event->platformTradeNo === null ||
-                    $pay->receivedAmount() !== $event->amount
-                ) {
+                    $pay->receivedAmount() !== $event->receivedAmount) {
                     return $ignore('additional_receipt');
                 }
                 $this->assertNotification($biz, $pay);
-                if ($pay['receipt_flow_id'] !== null) {
-                    $primary = $this->flows->lock($pay['receipt_flow_id']);
-                    if (
-                        $primary['pay_no'] !== $payNo ||
-                        $primary['receipt_scope_key'] !== $event->scopeKey
-                    ) {
-                        throw new RuntimeException('原主流水关联不一致');
-                    }
-                    if ((int) $primary['amount'] !== $event->amount) {
-                        return $ignore('event_content_conflict');
-                    }
-                    return $this->recordReceipt(
-                        $primary,
-                        $requestId,
-                        Result::CONFIRMATION_REPLAYED,
-                        $notification,
-                    );
+                if ($pay['event_key'] !== null) {
+                    return $this->recordReceipt($pay, Result::CONFIRMATION_REPLAYED, $notification);
                 }
-                if ($pay['confirmation_source'] !== TradeConstant::CONFIRMATION_MANUAL) {
-                    throw new RuntimeException('自动成功缺少主流水');
+                if ((int) $pay['confirmation_source'] !== TradeConstant::CONFIRMATION_MANUAL) {
+                    return $ignore('additional_receipt');
                 }
                 $reason = Result::MANUAL_EVIDENCE_SUPPLEMENTED;
             } else {
-                // 插件已按本单快照完成匹配；核心只核对标准应付事实，不解释备注或偏移策略。
-                if ($event->amount !== (int) $pay['pay_amount']) {
+                if ($event->receivedAmount !== (int) $pay['pay_amount']) {
                     return $ignore('receipt_value_mismatch');
                 }
-                if (
-                    !in_array(
-                        $before,
-                        [
-                            TradeConstant::ORDER_STATUS_CREATED,
-                            TradeConstant::ORDER_STATUS_PAYING,
-                            TradeConstant::ORDER_STATUS_CLOSED,
-                            TradeConstant::ORDER_STATUS_TIMEOUT,
-                        ],
-                        true,
-                    )
-                ) {
+                if (!in_array($before, [
+                    TradeConstant::ORDER_STATUS_CREATED,
+                    TradeConstant::ORDER_STATUS_PAYING,
+                    TradeConstant::ORDER_STATUS_CLOSED,
+                    TradeConstant::ORDER_STATUS_TIMEOUT,
+                ], true)) {
                     return $ignore('receipt_after_definitive_failure');
                 }
-                if ($pay['request_at'] === null) {
+                if ($pay['request_at'] === null || $pay['requires_receipt'] === null) {
                     return $ignore('execution_not_started');
                 }
-                if (
-                    $pay['channel_trade_no'] !== null &&
-                    $pay['channel_trade_no'] !== $event->platformTradeNo
-                ) {
-                    return $ignore('channel_reference_conflict');
-                }
-                $reason =
-                    in_array(
-                        $before,
-                        [TradeConstant::ORDER_STATUS_CLOSED, TradeConstant::ORDER_STATUS_TIMEOUT],
-                        true,
-                    ) || $received > $pay['expire_at']
-                        ? Result::LATE_DELIVERY_CONFIRMED
-                        : Result::RECEIPT_CONFIRMED;
+                // 付款窗口由插件按来源精度核对，迟到送达不能延长原窗口。
+                $late = in_array($before, [
+                    TradeConstant::ORDER_STATUS_CLOSED, TradeConstant::ORDER_STATUS_TIMEOUT,
+                ], true) || $received > $pay['expire_at'];
+                $reason = $late ? Result::LATE_DELIVERY_CONFIRMED : Result::RECEIPT_CONFIRMED;
             }
-            // 至此已经确定最终绑定；不先写候选行、待核对行或其他账户的无关收款。
-            $flowId = $this->flows->create([
-                'receipt_scope_key' => $event->scopeKey,
-                'plugin_code' => $event->pluginCode,
-                'event_key' => $event->eventKey,
-                'payload_digest' => $event->digest(),
-                'platform_trade_no' => $event->platformTradeNo,
-                'amount' => $event->amount,
-                'paid_at' => $event->paidAt,
+
+            $ext = $pay['ext_json'];
+            $ext['receipt'] = [
                 'received_at' => $received,
-                'pay_no' => $payNo,
                 'reason_code' => $reason,
-                'evidence_json' => json_encode(
-                    [
-                        'version' => 5,
-                        'pay_type' => $event->payType,
-                        'config_version' => $event->configVersion,
-                        'source_reference' => $event->sourceReference(),
-                    ],
-                    JSON_THROW_ON_ERROR,
-                ),
-            ]);
-            if ($before === TradeConstant::ORDER_STATUS_SUCCESS) {
-                $this->payOrders->saveLifecycle(
-                    $payNo,
-                    $before,
-                    ['receipt_flow_id' => $flowId, 'channel_order_no' => $event->channelOrderNo],
-                    $time,
-                );
-            } else {
-                $this->payOrders->saveLifecycle(
-                    $payNo,
-                    $before,
-                    [
-                        'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                        'receipt_flow_id' => $flowId,
-                        'confirmation_source' => TradeConstant::CONFIRMATION_RECEIPT,
-                        'channel_trade_no' => $event->platformTradeNo,
-                        'channel_order_no' => $event->channelOrderNo,
-                        'paid_at' => $event->paidAt,
-                    ] + $this->receiptAmountChanges($pay, $event->amount, $event->eventKey),
-                    $time,
-                );
+                'source_reference' => $event->sourceReference(),
+            ];
+            if ($confirmed && $pay['paid_at'] !== $event->paidAt) {
+                $ext['receipt']['source_paid_at'] = $event->paidAt;
+            }
+            $changes = [
+                'event_key' => $event->eventKey,
+                'receipt_digest' => $digest,
+                'channel_order_no' => $event->channelOrderNo,
+                'ext_json' => json_encode($ext, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            ];
+            if (!$confirmed) {
+                $changes += [
+                    'status' => TradeConstant::ORDER_STATUS_SUCCESS,
+                    'confirmation_source' => TradeConstant::CONFIRMATION_RECEIPT,
+                    'channel_trade_no' => $event->platformTradeNo,
+                    'received_amount' => $event->receivedAmount,
+                    'paid_at' => $event->paidAt,
+                ];
+            }
+            $this->payOrders->saveLifecycle($payNo, $before, $changes, $time);
+            $saved = $this->payOrders->find($payNo) ?? throw new RuntimeException('支付单不可读取');
+            if (!$confirmed) {
                 $this->bizOrders->saveLifecycle(
                     $biz['biz_no'],
                     (int) $biz['status'],
-                    [
-                        'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                        'paid_amount' => (int) $biz['order_amount'],
-                        'paid_at' => $event->paidAt,
-                    ],
+                    ['status' => TradeConstant::ORDER_STATUS_SUCCESS, 'paid_at' => $event->paidAt],
                     $time,
                 );
-                $confirmedBiz =
-                    $this->bizOrders->find($biz['biz_no']) ??
+                $confirmedBiz = $this->bizOrders->find($biz['biz_no']) ??
                     throw new RuntimeException('成功业务单不可读取');
-                $confirmedPay =
-                    $this->payOrders->find($payNo) ??
-                    throw new RuntimeException('成功支付单不可读取');
-                $this->notifications->createPaySuccess($confirmedBiz, $confirmedPay, $time);
+                $this->notifications->createPaySuccess($confirmedBiz, $saved, $time);
             }
-            return $this->recordReceipt(
-                $this->flows->lock($flowId),
-                $requestId,
-                $reason,
-                $notification,
-                $before,
-            );
-        });
+            return $this->recordReceipt($saved, $reason, $notification, $before);
+        };
+        return $this->confirmTransaction($target, $result->eventKey, $result->channelTradeNo, $operation);
     }
 
     /**
      * 已验签的平台订单确认；入口完成标准字段检查，锁内重新核对原单及配置归属。
      * 不生成到账流水，不以平台受理/浏览器回跳代替成功；重复通知只核验原通知责任。
      *
-     * @param array<string,mixed> $result event_key 为 null 的标准成功结果，金额为分。
-     * @return array{flow_id:null,pay_no:string,matched:true,reason:string}
+     * @return array{pay_no:string,matched:true,reason:string}
      */
     public function confirmPayment(
         PayOrder $target,
-        array $result,
+        PaymentConfirmation $result,
         ChannelNotifyContext $context,
-        string $requestId,
         array $notification,
     ): array {
-        return $this->transactionRetry(function () use (
+        $operation = function () use (
             $target,
             $result,
             $context,
-            $requestId,
             $notification,
         ): array {
             $biz = $this->bizOrders->lock($target['biz_no']);
@@ -784,9 +742,10 @@ final class PayOrderLifecycleService extends BaseService
             $scope = $this->scopes->lock($pay['receipt_scope_key']);
             $this->assertOrderLink($biz, $pay);
             $revision = $pay->channelRevision;
+            $channelOrderNo = $result->orderReference($pay['channel_order_no']);
             $before = (int) $pay['status'];
             if (
-                $pay['pay_no'] !== $result['pay_no'] ||
+                $pay['pay_no'] !== $result->payNo ||
                 ($context->payNo !== null && $pay['pay_no'] !== $context->payNo) ||
                 $pay['channel_id'] !== $context->channelId ||
                 $pay['plugin_code'] !== $context->pluginCode ||
@@ -796,29 +755,29 @@ final class PayOrderLifecycleService extends BaseService
                 $revision === null ||
                 $revision['api_config_id'] !== $context->configurationId ||
                 (int) $revision['config_version'] !== $context->configurationVersion ||
-                ($pay['ext_json']['payment_context']['pay_type'] ?? null) !== $result['pay_type'] ||
-                $context->payType !== $result['pay_type'] ||
-                $result['paid_amount'] !== $pay->originalAmount() ||
-                $result['received_amount'] !== $result['paid_amount'] ||
-                // 已准备监听识别值的订单仍必须提交真实流水，不能走此入口绕过原防重规则。
-                isset($pay['ext_json']['personal_receipt']['match_mode']) ||
-                $pay['receipt_flow_id'] !== null ||
-                ($pay['channel_trade_no'] !== null &&
-                    $pay['channel_trade_no'] !== $result['chan_trade_no']) ||
+                ($pay['ext_json']['pay_type'] ?? null) !== $result->payType ||
+                $context->payType !== $result->payType ||
+                $result->orderAmount !== (int) $biz['order_amount'] ||
+                $result->receivedAmount !== $result->orderAmount ||
+                // 只允许原单明确接受无流水确认，回调不能降级交易证据。
+                $pay['requires_receipt'] !== 0 ||
+                $result->eventKey !== null ||
+                $pay['event_key'] !== null ||
+                !$this->matchesTradeNo($pay, $result->channelTradeNo) ||
                 ($pay['channel_order_no'] !== null &&
-                    $pay['channel_order_no'] !== $result['chan_order_no'])
+                    $pay['channel_order_no'] !== $channelOrderNo)
             ) {
                 throw new BusinessException(
                     '平台通知与订单金额或归属不一致',
                     ApiResponseConstant::FORBIDDEN,
                 );
             }
-            // 可选真实交易号沿用现有唯一约束；epay 只给平台订单号时不参与这项防重。
+            // 有真实交易号时，跨支付单核对其唯一性。
             if (
-                $result['chan_trade_no'] !== null &&
+                $result->channelTradeNo !== null &&
                 $this->payOrders->hasSuccessfulTrade(
                     $pay['plugin_code'],
-                    $result['chan_trade_no'],
+                    $result->channelTradeNo,
                     $pay['pay_no'],
                 )
             ) {
@@ -830,9 +789,9 @@ final class PayOrderLifecycleService extends BaseService
             $time = $this->clock->now()->format('Y-m-d H:i:s');
             if ($before === TradeConstant::ORDER_STATUS_SUCCESS) {
                 if (
-                    $pay['channel_order_no'] !== $result['chan_order_no'] ||
-                    $pay['channel_trade_no'] !== $result['chan_trade_no'] ||
-                    $pay->receivedAmount() !== $result['received_amount']
+                    $pay['channel_order_no'] !== $channelOrderNo ||
+                    $pay['channel_trade_no'] !== $result->channelTradeNo ||
+                    $pay->receivedAmount() !== $result->receivedAmount
                 ) {
                     throw new BusinessException(
                         '重复通知与已确认交易不一致',
@@ -854,7 +813,7 @@ final class PayOrderLifecycleService extends BaseService
                         true,
                     ) ||
                     $pay['request_at'] === null ||
-                    (int) $pay['pay_amount'] !== $result['paid_amount']
+                    (int) $pay['pay_amount'] !== $result->orderAmount
                 ) {
                     throw new BusinessException(
                         '当前订单不能接受平台成功确认',
@@ -863,7 +822,7 @@ final class PayOrderLifecycleService extends BaseService
                 }
                 // 插件须返回时间；来源缺失时使用本次接收时间，重报保留首次确认时间。
                 // 本地关闭/超时不证明上游未支付，验签成功的原单仍可确认。
-                $paidAt = $result['paid_at'];
+                $paidAt = $result->paidAt;
                 if (
                     $paidAt < $pay['created_at'] ||
                     $paidAt > $context->receivedAt->format('Y-m-d H:i:s')
@@ -879,10 +838,11 @@ final class PayOrderLifecycleService extends BaseService
                     [
                         'status' => TradeConstant::ORDER_STATUS_SUCCESS,
                         'confirmation_source' => TradeConstant::CONFIRMATION_RECEIPT,
-                        'channel_order_no' => $result['chan_order_no'],
-                        'channel_trade_no' => $result['chan_trade_no'],
+                        'channel_order_no' => $channelOrderNo,
+                        'channel_trade_no' => $result->channelTradeNo,
                         'paid_at' => $paidAt,
-                    ] + $this->receiptAmountChanges($pay, $result['received_amount'], null),
+                        'received_amount' => $result->receivedAmount,
+                    ],
                     $time,
                 );
                 $this->bizOrders->saveLifecycle(
@@ -890,7 +850,6 @@ final class PayOrderLifecycleService extends BaseService
                     (int) $biz['status'],
                     [
                         'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                        'paid_amount' => $result['paid_amount'],
                         'paid_at' => $paidAt,
                     ],
                     $time,
@@ -909,9 +868,8 @@ final class PayOrderLifecycleService extends BaseService
                     'channel_id' => $context->channelId,
                     'plugin_code' => $context->pluginCode,
                     'pay_no' => $pay['pay_no'],
-                    'request_id' => $requestId,
                     'event_key' => null,
-                    'amount' => $result['received_amount'],
+                    'amount' => $result->receivedAmount,
                     'paid_at' =>
                         $before === TradeConstant::ORDER_STATUS_SUCCESS ? $pay['paid_at'] : $paidAt,
                     'result_status' =>
@@ -923,12 +881,12 @@ final class PayOrderLifecycleService extends BaseService
                 ] + $notification,
             );
             return [
-                'flow_id' => null,
                 'pay_no' => $pay['pay_no'],
                 'matched' => true,
                 'reason' => $reason,
             ];
-        });
+        };
+        return $this->confirmTransaction($target, null, $result->channelTradeNo, $operation);
     }
 
     /**
@@ -991,30 +949,11 @@ final class PayOrderLifecycleService extends BaseService
         return true;
     }
 
-    /**
-     * 服务在确认事务内，用平台成功结果、绑定流水或人工证据定稿金额及事件身份。
-     * 有真实流水才记录事件身份；普通平台订单确认和人工确认不造流水键。
-     *
-     * @param int $received 实际到账金额，整数分。
-     * @param string|null $eventKey 本次实际关联的流水身份；无流水时为 null。
-     * @return array{pay_amount:int,ext_json:string}
-     */
-    private function receiptAmountChanges(PayOrder $pay, int $received, ?string $eventKey): array
+    /** 锁内核对建单时的稳定交易引用。未确认时不能拿预留编号代替到账证据。 */
+    private function matchesTradeNo(PayOrder $pay, ?string $tradeNo): bool
     {
-        $extension = $pay['ext_json'] ?? [];
-        $extension['personal_receipt']['original_amount'] = $pay->originalAmount();
-        $extension['personal_receipt']['receipt_amount'] = $pay->receiptAmount();
-        $extension['personal_receipt']['notified_amount'] = $received;
-        // 付款时间和交易号由调用方写入支付单列；这里仅保留金额语义及流水身份。
-        if ($eventKey === null) {
-            unset($extension['personal_receipt']['event_key']);
-        } else {
-            $extension['personal_receipt']['event_key'] = $eventKey;
-        }
-        return [
-            'pay_amount' => $pay->originalAmount(),
-            'ext_json' => json_encode($extension, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-        ];
+        $expected = $pay['channel_trade_no'] ?? $pay['ext_json']['execution']['expected_trade_no'] ?? null;
+        return $expected === null || $expected === $tradeNo;
     }
 
     /** 统一关联不变量，不能仅凭 pay_no 属于某张表就推进另一个业务需求。 */
@@ -1024,7 +963,9 @@ final class PayOrderLifecycleService extends BaseService
             $pay['biz_no'] !== $biz['biz_no'] ||
             $biz['active_pay_no'] !== $pay['pay_no'] ||
             (int) $biz['attempt_count'] !== 1 ||
-            (int) $biz['order_amount'] !== $pay->originalAmount() ||
+            (int) $pay['pay_amount'] < (int) $biz['order_amount'] ||
+            ($pay['event_key'] === null) !== ($pay['receipt_digest'] === null) ||
+            ($pay['event_key'] !== null && (int) $pay['status'] !== TradeConstant::ORDER_STATUS_SUCCESS) ||
             (int) $biz['status'] !== (int) $pay['status']
         ) {
             throw new RuntimeException('业务单与唯一支付尝试不一致');
@@ -1051,38 +992,70 @@ final class PayOrderLifecycleService extends BaseService
         }
     }
 
-    /** 最终流水的处理历史与成功事务提交；重复回调只追加历史，不新增流水。 */
+    /** 回调原文属于本次投递，重报沿用首次绑定的事件、金额和来源付款时间。 */
     private function recordReceipt(
-        ReceiptFlow $flow,
-        string $requestId,
+        PayOrder $pay,
         string $reason,
         array $notification,
         ?int $before = null,
     ): array {
-        $summary = [];
-        if ($before !== null) {
-            $summary['before_status'] = $before;
+        $receipt = $pay['ext_json']['receipt'] ?? [];
+        if (!isset($receipt['received_at']) || $pay['receipt_digest'] === null || $pay->receivedAmount() === null) {
+            throw new RuntimeException('已绑定的到账证据不完整');
         }
-        $this->logs->record(
-            [
-                'pay_no' => $flow['pay_no'],
-                'request_id' => $requestId,
-                'event_key' => $flow['event_key'],
-                'amount' => (int) $flow['amount'],
-                'paid_at' => $flow['paid_at'],
-                'result_status' =>
-                    $reason === Result::CONFIRMATION_REPLAYED
-                        ? Result::CALLBACK_REPLAYED
-                        : Result::CALLBACK_CONFIRMED,
-                'result_code' => $reason,
-                'summary' => $summary,
-            ] + $notification,
-        );
-        return [
-            'flow_id' => $flow['id'],
-            'pay_no' => $flow['pay_no'],
-            'matched' => true,
-            'reason' => $reason,
-        ];
+        $this->logs->record([
+            'pay_no' => $pay['pay_no'],
+            'event_key' => $pay['event_key'],
+            'amount' => $pay->receivedAmount(),
+            'paid_at' => $receipt['source_paid_at'] ?? $pay['paid_at'],
+            'result_status' => $reason === Result::CONFIRMATION_REPLAYED
+                ? Result::CALLBACK_REPLAYED
+                : Result::CALLBACK_CONFIRMED,
+            'result_code' => $reason,
+            'summary' => $before === null ? [] : ['before_status' => $before],
+        ] + $notification);
+        return ['pay_no' => $pay['pay_no'], 'matched' => true, 'reason' => $reason];
+    }
+
+    /**
+     * 仅处理收款身份的唯一冲突。事务已回滚，按已提交的归属判断，不吞其他数据库错误。
+     * 同单重报只重新进入锁内幂等核对，闭包内没有平台请求。
+     * @template T
+     * @param callable():T $operation
+     * @return T
+     */
+    private function confirmTransaction(
+        PayOrder $target,
+        ?string $eventKey,
+        ?string $tradeNo,
+        callable $operation,
+    ): mixed {
+        try {
+            return $this->transactionRetry($operation);
+        } catch (DatabaseException|PDOException $error) {
+            $info = $error instanceof DatabaseException
+                ? $error->getData()['PDO Error Info'] ?? []
+                : $error->errorInfo;
+            $driver = (int) ($info['Driver Error Code'] ?? $info[1] ?? 0);
+            $message = (string) ($info['Driver Error Message'] ?? $info[2] ?? '');
+            if ($driver !== 1062 ||
+                !preg_match('/for key [\'\x60](?:[^\'\x60]+\.)?uk_pay_plugin_(event|trade)[\'\x60]\s*$/iD', $message)) {
+                throw $error;
+            }
+            $owners = $this->payOrders->consumedReceipts(
+                $target['plugin_code'],
+                $eventKey === null ? [] : [$eventKey],
+                $tradeNo === null ? [] : [$tradeNo],
+            );
+            if ($owners === []) {
+                throw $error;
+            }
+            foreach ($owners as $owner) {
+                if ($owner['pay_no'] !== $target['pay_no']) {
+                    throw new BusinessException('收款凭证已用于其他订单', ApiResponseConstant::CONFLICT);
+                }
+            }
+            return $this->transaction($operation);
+        }
     }
 }

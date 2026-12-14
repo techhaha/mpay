@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use DateTimeImmutable;
+use RuntimeException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
-use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
+use app\common\interface\PaymentOrderInterface;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\util\Clock;
 use app\common\util\HttpClient;
@@ -15,20 +20,12 @@ use app\exception\PaymentDefinitiveException;
 use app\exception\PaymentUncertainException;
 use app\exception\ReceiptCollectionException;
 use app\exception\UnsupportedPaymentOperationException;
-use app\model\payment\PayOrder;
-use app\repository\payment\config\PaymentChannelRepository;
-use app\repository\payment\trade\BizOrderRepository;
-use app\repository\payment\trade\PayOrderRepository;
 use app\service\system\config\ProxyConfigService;
-use DateTimeImmutable;
-use mpay\premium\shouqianbamall\Client;
 use mpay\premium\shared\LicenseException;
-use RuntimeException;
+use mpay\premium\shouqianbamall\Client;
 use think\Cache;
 use think\Config;
-use think\facade\Db;
 use think\Request;
-use think\Response;
 
 /** 收钱吧小店免输入收款；独立账号状态，签名由 SDK 独立缓存并按明确错误按需刷新。 */
 final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptCollectorInterface
@@ -62,9 +59,6 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
         private readonly HttpClient $http,
         private readonly ProxyConfigService $proxies,
         private readonly Cache $cache,
-        private readonly PayOrderRepository $orders,
-        private readonly BizOrderRepository $business,
-        private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
         private readonly Config $config,
     ) {
@@ -113,13 +107,21 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
         return $this->paymentInfo['prelogin'];
     }
 
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
     {
-        $previous = $order['extra']['dynamic_receipt'] ?? null;
-        if (is_array($previous) && ($previous['phase'] ?? '') === 'ready') {
+        return true;
+    }
+
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
+    {
+        $previous = $order->pluginData;
+        if (($previous['phase'] ?? '') === 'ready') {
             return $this->presentation($order, $previous);
         }
-        if (is_array($previous) && ($previous['phase'] ?? '') === 'creating' && empty($previous['platform_id'])) {
+        if ($previous !== [] && !in_array($previous['phase'] ?? '', ['creating', 'rejected'], true)) {
+            throw new PaymentUncertainException('原收款单创建阶段无效，不能重复创建');
+        }
+        if (($previous['phase'] ?? '') === 'creating' && empty($previous['platform_id'])) {
             throw new PaymentUncertainException('原收款单创建结果尚未确定，不能重复创建');
         }
         try {
@@ -130,26 +132,28 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
                 ? $error
                 : new PaymentDefinitiveException($error->diagnostic['message']);
             // 已有平台创建事实的原单不能因当前凭证不可用被改判为确定失败。
-            if (is_array($previous) && ($previous['phase'] ?? '') === 'creating') {
+            if (($previous['phase'] ?? '') === 'creating') {
                 throw new PaymentUncertainException($failure->getMessage());
             }
             throw $failure;
         }
-        $meta = $this->prepare($order, $session);
-        if ($meta['phase'] === 'ready') {
-            return $this->presentation($order, $meta);
-        }
+        $meta = $this->prepare($order, $access, $session);
         $usedSession = $session;
+        $platformOrder = [
+            'pay_no' => $order->payNo,
+            'amount' => $order->orderAmount,
+            'notify_url' => $order->notifyUrl,
+        ];
         $deadline = $this->clock->now()->modify('+15 seconds');
         try {
-            $created = $sdk->create($this->configuration, $session, $order, $meta, $deadline);
+            $created = $sdk->create($this->configuration, $session, $platformOrder, $meta, $deadline);
         } catch (LicenseException $error) {
             $meta['phase'] = 'rejected';
-            $this->persist($order, $meta);
+            $access->savePluginData($meta);
             throw new PaymentDefinitiveException($error->getMessage(), $error);
         } catch (PaymentDefinitiveException $error) {
             $meta['phase'] = 'rejected';
-            $this->persist($order, $meta);
+            $access->savePluginData($meta);
             throw $error;
         } catch (ReceiptCollectionException $error) {
             if ($error->reasonCode === 'authentication_expired') {
@@ -158,13 +162,13 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
             $message = $error->diagnostic['message'] ?: '平台创建未完成';
             if (in_array($error->reasonCode, ['authentication_expired', 'scope_mismatch'], true)) {
                 $meta['phase'] = 'rejected';
-                $this->persist($order, $meta);
+                $access->savePluginData($meta);
                 throw new PaymentDefinitiveException($message);
             }
             throw new PaymentUncertainException($message);
         }
         $meta = array_replace($meta, $created, ['phase' => 'ready']);
-        $this->persist($order, $meta);
+        $access->savePluginData($meta);
         return $this->presentation($order, $meta);
     }
 
@@ -173,102 +177,47 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
      *
      * @return array<string,mixed> 原单建码进度，含 phase、amount（整数分）、收款范围、付款窗口和 platform_id；创建成功后补 qrcode。
      */
-    private function prepare(array $order, array $session): array
+    private function prepare(PaymentRequest $order, PaymentOrderInterface $access, array $session): array
     {
-        return Db::transaction(function () use ($order, $session): array {
-            $this->business->lock($order['biz_no']);
-            $pay = $this->orders->lock($order['pay_no']);
-            $this->channels->lock($order['channel_id']);
-            $this->assertExecution($pay, $order);
-            $ext = $pay['ext_json'] ?? [];
-            if (isset($ext['dynamic_receipt'])) {
-                $meta = $ext['dynamic_receipt'];
-                if (($meta['phase'] ?? '') === 'rejected') {
-                    throw new PaymentDefinitiveException('原收款单已被平台拒绝');
-                }
-                if (($meta['phase'] ?? '') !== 'ready' && empty($meta['platform_id'])) {
-                    throw new PaymentUncertainException('原收款单创建结果尚未确定');
-                }
-                return $meta;
-            }
-            $now = $this->clock->now()->format('Y-m-d H:i:s');
-            $expires = min($pay['expire_at'], $this->clock->now()->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')->format('Y-m-d H:i:s'));
-            $meta = ['plugin_code' => $this->getCode(), 'phase' => 'creating', 'amount' => $order['amount'],
+        $prepared = $access->prepare(function (iterable $pending, DateTimeImmutable $time) use ($order, $session): array {
+            $now = $time->format('Y-m-d H:i:s');
+            $expires = min(
+                $order->expireAt,
+                $time->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')->format('Y-m-d H:i:s'),
+            );
+            $meta = ['plugin_code' => $this->getCode(), 'phase' => 'creating', 'amount' => $order->orderAmount,
                 'mall_sn' => $this->getConfig('mall_sn'), 'merchant_sn' => $session['merchant_sn'],
                 'store_sn' => $session['store_sn'] ?? '', 'effective_at' => $now, 'expire_at' => $expires, 'platform_id' => null];
-            $ext['dynamic_receipt'] = $meta;
-            $this->orders->saveReceiptContext($order['pay_no'], $order['amount'], $ext, $expires, $now);
-            $this->business->shortenExpiry($order['biz_no'], $expires);
-            return $meta;
+            return ['pay_amount' => $order->orderAmount, 'expire_at' => $expires, 'plugin_data' => $meta];
         });
-    }
-
-    private function persist(array $order, array $meta): void
-    {
-        Db::transaction(function () use ($order, $meta): void {
-            $this->business->lock($order['biz_no']);
-            $pay = $this->orders->lock($order['pay_no']);
-            $this->channels->lock($order['channel_id']);
-            $this->assertExecution($pay, $order);
-            $ext = $pay['ext_json'] ?? [];
-            $ext['dynamic_receipt'] = $meta;
-            $this->orders->saveReceiptContext(
-                $order['pay_no'],
-                (int) $pay['pay_amount'],
-                $ext,
-                $pay['expire_at'],
-                $this->clock->now()->format('Y-m-d H:i:s')
-            );
-        });
-    }
-
-    private function assertExecution(PayOrder $pay, array $order): void
-    {
-        $execution = $pay['ext_json']['payment_context']['execution'] ?? [];
-        $expected = $order['extra']['payment_context']['execution']['token'] ?? null;
-        if ($pay['biz_no'] !== $order['biz_no'] || $pay['channel_id'] !== $order['channel_id'] || $pay['plugin_code'] !== $this->getCode()
-            || (int) $pay['status'] !== TradeConstant::ORDER_STATUS_PAYING || !is_string($expected)
-            || ($execution['phase'] ?? '') !== 'claimed' || ($execution['token'] ?? '') !== $expected
-            || ($execution['lease_until'] ?? '') <= $this->clock->now()->format('Y-m-d H:i:s')) {
-            throw new PaymentUncertainException('原付款执行已失去执行权，保留创建事实待核对');
+        $meta = $prepared['plugin_data'];
+        if (($meta['phase'] ?? '') === 'rejected') {
+            throw new PaymentDefinitiveException('原收款单已被平台拒绝');
         }
+        if (($meta['phase'] ?? '') !== 'creating') {
+            throw new PaymentUncertainException('原收款单进度异常，不能重复创建');
+        }
+        return $meta;
     }
 
-    private function presentation(array $order, array $meta): array
+    private function presentation(PaymentRequest $order, array $meta): PaymentResult
     {
-        if (($meta['plugin_code'] ?? '') !== $this->getCode() || ($meta['amount'] ?? null) !== $order['amount']
+        if (($meta['plugin_code'] ?? '') !== $this->getCode() || ($meta['amount'] ?? null) !== $order->orderAmount
             || !is_string($meta['qrcode'] ?? null) || strlen($meta['qrcode']) > 2331
             || !in_array(parse_url($meta['qrcode'], PHP_URL_SCHEME), ['http', 'https'], true)) {
             throw new PaymentUncertainException('原收款单创建事实或二维码无效');
         }
-        return ['status' => 'pending', 'pay_no' => $order['pay_no'], 'paid_amount' => null,
-            'chan_order_no' => $meta['platform_id'], 'chan_trade_no' => null, 'pay_type' => $order['pay_type_code'],
-            'pay_product' => self::PRODUCT, 'pay_action' => self::ACTION,
-            'presentation' => ['pay_page' => 'page', 'pay_params' => [
-                '_page' => 'dynamicReceipt', 'payment_url' => $meta['qrcode']]]];
-    }
-
-    public function query(array $order): array
-    {
-        return ['status' => 'pending', 'pay_no' => $order['pay_no'], 'paid_amount' => null,
-            'chan_order_no' => $order['chan_order_no'] ?? null, 'chan_trade_no' => $order['chan_trade_no'] ?? null];
-    }
-
-    public function close(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function notifySuccess(): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function notifyFail(string $message): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
+        return PaymentResult::pending(
+            $order->payNo,
+            $order->payType,
+            self::PRODUCT,
+            self::ACTION,
+            [
+                'pay_page' => 'page',
+                'pay_params' => ['_page' => 'dynamicReceipt', 'payment_url' => $meta['qrcode']],
+            ],
+            $meta['platform_id'],
+        );
     }
 
     /**
@@ -278,9 +227,9 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
      *     records: list<array{record: array<string,mixed>, consumed_pay_no: string|null}>,
      *     orders: array<string,array<string,mixed>>
      * } $payload 内部采集批次；orders 按支付号索引，consumed_pay_no 为已绑定支付号，未绑定时为 null。
-     * @return list<array<string,mixed>> 本通道匹配成功的统一确认结果，由公共生命周期逐笔处理。
+     * @return list<PaymentConfirmation> 本通道匹配成功的统一确认结果，由公共生命周期逐笔处理。
      */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
         if ($payload instanceof Request) {
             throw new UnsupportedPaymentOperationException();
@@ -300,7 +249,7 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
                 continue;
             }
             $seen[$record['event_key']] = true;
-            $meta = $pay['ext_json']['dynamic_receipt'] ?? [];
+            $meta = $pay['plugin_data'] ?? [];
             if (($meta['plugin_code'] ?? '') !== $this->getCode() || !in_array($meta['phase'] ?? '', ['creating', 'ready'], true)
                 || $pay['channel_id'] !== $context['channel_id'] || $pay['pay_type'] !== $record['pay_type']
                 || $pay['pay_amount'] !== $record['amount'] || ($meta['amount'] ?? null) !== $record['amount']
@@ -313,10 +262,18 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
                 continue;
             }
             $used[$reference] = true;
-            $results[] = ['status' => 'success', 'pay_no' => $pay['pay_no'], 'paid_amount' => $pay['pay_amount'],
-                'chan_order_no' => $meta['platform_id'] ?? (($extra['platform_id'] ?? '') ?: $record['trade_no']),
-                'chan_trade_no' => $record['trade_no'], 'pay_type' => $record['pay_type'], 'received_amount' => $record['amount'],
-                'paid_at' => $record['paid_at'], 'event_key' => $record['event_key'], 'raw' => $record['raw']];
+            $results[] = new PaymentConfirmation(
+                payNo: $pay['pay_no'],
+                orderAmount: $pay['order_amount'],
+                // 创建中的原单可能刚保存平台订单号，缺失时交给确认事务按锁内原单补齐。
+                channelOrderNo: $meta['platform_id'] ?? $extra['platform_id'] ?? null,
+                channelTradeNo: $record['trade_no'],
+                payType: $record['pay_type'],
+                receivedAmount: $record['amount'],
+                paidAt: $record['paid_at'],
+                eventKey: $record['event_key'],
+                raw: $record['raw'],
+            );
         }
         return $results;
     }
@@ -336,7 +293,7 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
     private function run(array $orders, array $channels, DateTimeImmutable $deadline, bool $probe): iterable
     {
         $active = array_fill_keys(array_column(array_filter($orders, static fn (array $pay): bool =>
-            in_array($pay['ext_json']['dynamic_receipt']['phase'] ?? '', ['creating', 'ready'], true)), 'channel_revision_id'), true);
+            in_array($pay['plugin_data']['phase'] ?? '', ['creating', 'ready'], true)), 'channel_revision_id'), true);
         $groups = [];
         foreach ($channels as $id => $channel) {
             $settings = $channel['configuration'];
@@ -416,7 +373,7 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
                 continue;
             }
             $eligible = array_filter($orders, static fn (array $pay): bool => in_array($pay['channel_revision_id'], $ids, true)
-                && in_array($pay['ext_json']['dynamic_receipt']['phase'] ?? '', ['creating', 'ready'], true));
+                && in_array($pay['plugin_data']['phase'] ?? '', ['creating', 'ready'], true));
             if (!$probe && $eligible === []) {
                 if ($force) {
                     // 无原单的恢复只能由已有 prelogin 入口报告；提前结束 collect，给它保留本轮预算。

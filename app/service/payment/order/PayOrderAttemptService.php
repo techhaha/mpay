@@ -70,7 +70,7 @@ final class PayOrderAttemptService
             if ($pay['biz_no'] !== $biz['biz_no'] || (int) $biz['attempt_count'] !== 1) {
                 throw new RuntimeException('业务单的支付尝试关联失效');
             }
-            if (($pay['ext_json']['payment_context']['pay_type'] ?? null) !== $payType) {
+            if (($pay['ext_json']['pay_type'] ?? null) !== $payType) {
                 throw new BusinessException(
                     '订单已选择其他支付方式',
                     ApiResponseConstant::CONFLICT,
@@ -222,16 +222,11 @@ final class PayOrderAttemptService
                 'expire_at' => $expireAt,
                 'ext_json' => json_encode(
                     [
-                        'payment_context' => [
-                            'pay_type' => $payType,
-                            'device' => $context['device'] ?? null,
-                        ],
-                        'personal_receipt' => [
-                            // 测试身份只取自运行环境，不接受易支付参数伪造；后续切换入口仍明确标注合成订单。
-                            'test_only' => $this->config->get('mpay.environment') === 'testing',
-                            'config_version' => $selection['config_version'],
-                            'plugin_version' => $selection['plugin_version'],
-                        ],
+                        'pay_type' => $payType,
+                        'device' => $context['device'] ?? null,
+                        'test_only' => $this->config->get('mpay.environment') === 'testing',
+                        'config_version' => $selection['config_version'],
+                        'plugin_version' => $selection['plugin_version'],
                     ],
                     JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE,
                 ),

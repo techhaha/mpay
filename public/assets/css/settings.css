@@ -38,6 +38,35 @@
 .settings-form .layui-input-block {
     margin-left: 0;
 }
+.proxy-help {
+    margin-top: 10px;
+    color: var(--mpay-muted);
+    font-size: 13px;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+}
+.proxy-help dl {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 6px 16px;
+    margin: 12px 0;
+}
+.proxy-help dd {
+    margin: 0;
+}
+.proxy-help code {
+    color: var(--mpay-text);
+    user-select: all;
+}
+@media (max-width: 540px) {
+    .proxy-help dl {
+        grid-template-columns: 1fr;
+        gap: 0;
+    }
+    .proxy-help dd + dt {
+        margin-top: 8px;
+    }
+}
 .settings-form [data-form-status] {
     margin-left: 12px;
     font-size: 12px;

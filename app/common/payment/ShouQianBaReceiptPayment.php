@@ -9,6 +9,7 @@ use app\common\constant\TradeConstant;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\sdk\shouqianba\ShouQianBaClient;
 use app\common\util\Clock;
+use app\common\util\HttpClient;
 use app\common\util\Money;
 use app\common\util\SafeLogger;
 use app\exception\BusinessException;
@@ -18,6 +19,7 @@ use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentChannelRepository;
 use app\repository\payment\trade\BizOrderRepository;
 use app\repository\payment\trade\PayOrderRepository;
+use app\service\system\config\ProxyConfigService;
 use DateTimeImmutable;
 use DateTimeZone;
 use LogicException;
@@ -35,7 +37,7 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
     protected array $paymentInfo = [
         'code' => 'shouqianba_receipt',
         'name' => '收钱吧码牌收款',
-        'version' => '1.0.0',
+        'version' => '1.1.0',
         'pay_types' => ['alipay', 'wxpay', 'unionpay'],
         'prelogin' => true,
         'config_schema' => [
@@ -133,6 +135,7 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
                 'help' =>
                     '支持终端编号或码牌指纹；留空时从收钱吧码牌链接读取指纹，无法读取时不限定终端。',
             ],
+            ...ProxyConfigService::FIELDS,
         ],
     ];
 
@@ -141,7 +144,8 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
         private readonly BizOrderRepository $businessOrders,
         private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
-        private readonly ShouQianBaClient $client,
+        private readonly HttpClient $http,
+        private readonly ProxyConfigService $proxies,
         private readonly Cache $cache,
         private readonly Config $config,
         private readonly SafeLogger $logger,
@@ -553,7 +557,7 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
      * 只有本插件解释收钱吧登录、门店和终端字段；相同登录不同门店共用状态并按轮切换。
      * 原单收款范围不变时才使用当前认证参数，避免编辑配置把旧订单切到另一收款账号。
      * 轮转位置复用入口本次读取；凭证候选仅保存摘要到密码的映射，不复制完整配置。
-     * @return array<string,array<string,array{channels:array,settings:array,digests:array<string,string>}>> 登录账号 → 查询范围。
+     * @return array<string,array<string,array{channels:array,settings:array,digests:array<string,string>,proxies:array<string,true>}>> 登录账号 → 查询范围。
      */
     private function collectionGroups(array $channels, ?string $last): array
     {
@@ -574,20 +578,23 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
                 }
                 if ($same) {
                     $settings['watcher_password'] = $current['watcher_password'];
+                    $settings['proxy_enabled'] = $current['proxy_enabled'] ?? false;
+                    $settings['proxy_url'] = $current['proxy_url'] ?? '';
                 }
             }
             $login = hash('sha256', $this->getCode() . ':' . $settings['watcher_username']);
             $scope = ShouQianBaClient::scopeKey($settings);
             $password = $settings['watcher_password'];
-            $digest = hash(
-                'sha256',
+            $digest = $this->proxies->sessionDigest(
                 preg_match('/^[a-fA-F0-9]{32}$/D', $password)
                     ? strtolower($password)
                     : md5($password),
+                $settings,
             );
             $groups[$login][$scope]['channels'][(string) $id] = $channel;
             $groups[$login][$scope]['settings'] ??= $settings;
             $groups[$login][$scope]['digests'][$digest] = $password;
+            $groups[$login][$scope]['proxies'][$this->proxies->effective($settings)] = true;
         }
         ksort($groups);
         $keys = array_keys($groups);
@@ -617,7 +624,9 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
         }
         $persisted = $state;
         $digests = [];
+        $proxies = [];
         foreach ($group as $item) {
+            $proxies += $item['proxies'];
             $digests += $item['digests'];
         }
         // 明确换了唯一认证参数可立即重试；普通配置变化不会跳过保活间隔或清除登录态。
@@ -672,6 +681,11 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
         $state['scope_cursor'] = $index + 1;
         $this->queriedAccounts[$key] = true;
         try {
+            if (count($proxies) !== 1) {
+                throw new ReceiptCollectionException('configuration_conflict', null, [
+                    'stage' => '合并账号', 'message' => '同一登录账号的代理设置不一致，请核对通道配置',
+                ]);
+            }
             // 已验证凭证仍在当前配置中时优先复用；不在不同密码之间反复登录。
             $known = $state['credential_digest'] ?? '';
             if (isset($digests[$known])) {
@@ -691,7 +705,8 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
             }
             $state['credential_digest'] = $credential;
             $session = is_array($state['session'] ?? null) ? $state['session'] : [];
-            $state['session'] = $this->client->authenticate($settings, $session, $until);
+            $client = new ShouQianBaClient($this->proxies->client($this->http, $settings), $this->clock);
+            $state['session'] = $client->authenticate($settings, $session, $until);
             // 登录/刷新改变认证时立即保存；复用未变化的 token 无需在查询前重写。
             if (
                 ($persisted['session'] ?? null) !== $state['session'] ||
@@ -730,7 +745,7 @@ final class ShouQianBaReceiptPayment extends BasePayment implements ReceiptColle
                 );
             }
             $window = ['from' => $from, 'to' => $to, 'deadline' => $until];
-            $data = $this->client->query($settings, $window, $state['session'], $probe ? 1 : 200);
+            $data = $client->query($settings, $window, $state['session'], $probe ? 1 : 200);
             if (!$probe) {
                 $batch['records'] = $this->normalizeTransactions(
                     $data,

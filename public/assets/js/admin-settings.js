@@ -11,7 +11,14 @@ MpayAdmin.ready(function () {
         maintenance: ['technical_log_days'],
         page_display: ['home_enabled', 'about_enabled'],
         captcha: ['ttshitu_username', 'ttshitu_password'],
+        proxy: ['proxy_enabled', 'proxy_url'],
     };
+    function proxyFields(form) {
+        if (form.dataset.settingsGroup !== 'proxy') return;
+        const input = form.elements.proxy_url;
+        input.required = form.elements.proxy_enabled.checked;
+        input.closest('.layui-form-item').hidden = !input.required;
+    }
     function value(input) {
         return input.type === 'checkbox'
             ? input.checked
@@ -51,6 +58,7 @@ MpayAdmin.ready(function () {
                     : '';
         });
         layui.form.render('checkbox', 'settings-page-display');
+        layui.form.render('checkbox', 'settings-proxy');
         refresh.disabled = loading || saving.size > 0;
     }
     function display(group) {
@@ -64,6 +72,7 @@ MpayAdmin.ready(function () {
             if (input.type === 'checkbox') input.checked = group.values[name] === 1;
             else input.value = group.values[name];
         });
+        proxyFields(form);
         if (group.group === 'page_display') {
             const about = document.getElementById('admin-about-nav');
             if (about) {
@@ -76,6 +85,7 @@ MpayAdmin.ready(function () {
         const group = form.dataset.settingsGroup,
             previous = current.get(group);
         if (!previous) return;
+        proxyFields(form);
         const modified = fields[group].some(
             (name) => value(form.elements[name]) !== previous.values[name],
         );
@@ -104,6 +114,7 @@ MpayAdmin.ready(function () {
     forms.forEach((form) => {
         const group = form.dataset.settingsGroup;
         form.addEventListener('input', () => changed(form));
+        form.addEventListener('change', () => changed(form));
         form.addEventListener('submit', async (event) => {
             event.preventDefault();
             if (
@@ -152,7 +163,6 @@ MpayAdmin.ready(function () {
             }
         });
     });
-    layui.form.on('switch(page-display)', (event) => changed(event.elem.form));
     refresh.addEventListener('click', async () => {
         if (
             dirty.size &&

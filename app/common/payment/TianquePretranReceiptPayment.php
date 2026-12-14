@@ -21,6 +21,7 @@ use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentChannelRepository;
 use app\repository\payment\trade\BizOrderRepository;
 use app\repository\payment\trade\PayOrderRepository;
+use app\service\system\config\ProxyConfigService;
 use app\service\system\config\SystemConfigService;
 use DateTimeImmutable;
 use mpay\premium\shared\LicenseException;
@@ -40,7 +41,7 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
     private const NEEDS_CAPTCHA = false;
 
     protected array $paymentInfo = [
-        'code' => 'tianque_pretran_receipt', 'name' => '天阙Pretran动态码', 'version' => '1.3.0',
+        'code' => 'tianque_pretran_receipt', 'name' => '天阙Pretran动态码', 'version' => '1.4.0',
         'pay_types' => ['alipay', 'wxpay', 'unionpay'], 'prelogin' => true,
         'description' => '使用本插件前，请将网站与监听进程切换至 PHP 8.4+，并安装、启用 mpay_premium.so 扩展。',
         'config_schema' => [
@@ -51,6 +52,7 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
             ['type' => 'input', 'field' => 'receipt_account_no', 'title' => '平台商户号（mno）', 'value' => '', 'validate' => ['string', 'max' => 128]],
             ['type' => 'input', 'field' => 'receipt_merchant_name', 'title' => '平台商户名称', 'value' => '', 'validate' => ['string', 'max' => 128]],
             ['type' => 'input', 'field' => 'receipt_terminal_no', 'title' => '收款终端号', 'value' => '', 'validate' => ['string', 'max' => 128]],
+            ...ProxyConfigService::FIELDS,
             ['type' => 'number', 'field' => 'receipt_valid_seconds', 'title' => '收款有效期（秒）', 'value' => 300, 'validate' => ['require', 'between' => [60, 1800]]],
             ['type' => 'number', 'field' => 'receipt_watcher_query_interval_seconds', 'title' => '账号查询间隔（秒）', 'value' => 3, 'validate' => ['require', 'between' => [2, 300]]],
         ],
@@ -64,6 +66,7 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
 
     public function __construct(
         private readonly HttpClient $http,
+        private readonly ProxyConfigService $proxies,
         private readonly Cache $cache,
         private readonly PayOrderRepository $orders,
         private readonly BizOrderRepository $business,
@@ -106,6 +109,13 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
         return $this->client = new Client($this->http);
     }
 
+    /** 自定义出口只随本次账号调用使用，避免跨账号复用。 */
+    private function accountSdk(array $settings): Client
+    {
+        $http = $this->proxies->client($this->http, $settings);
+        return $http === $this->http ? $this->sdk() : new Client($http);
+    }
+
     public function isPreloginEnabled(): bool
     {
         return $this->paymentInfo['prelogin'];
@@ -121,13 +131,17 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
             throw new PaymentUncertainException('原收款单创建结果尚未确定，不能重复创建');
         }
         try {
+            $sdk = $this->accountSdk($this->configuration);
             $session = $this->paymentSession();
-        } catch (PaymentDefinitiveException $error) {
+        } catch (PaymentDefinitiveException | ReceiptCollectionException $error) {
+            $failure = $error instanceof PaymentDefinitiveException
+                ? $error
+                : new PaymentDefinitiveException($error->diagnostic['message']);
             // 已有平台创建事实的原单不能因当前凭证不可用被改判为确定失败。
             if (is_array($previous) && ($previous['phase'] ?? '') === 'creating') {
-                throw new PaymentUncertainException($error->getMessage());
+                throw new PaymentUncertainException($failure->getMessage());
             }
-            throw $error;
+            throw $failure;
         }
         $meta = $this->prepare($order);
         if ($meta['phase'] === 'ready') {
@@ -136,7 +150,7 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
         $usedSession = $session;
         $deadline = $this->clock->now()->modify('+15 seconds');
         try {
-            $created = $this->sdk()->create($this->configuration, $session, $order, $meta, $deadline);
+            $created = $sdk->create($this->configuration, $session, $order, $meta, $deadline);
         } catch (LicenseException $error) {
             $meta['phase'] = 'rejected';
             $this->persist($order, $meta);
@@ -357,6 +371,8 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
             if (is_array($current) && ($current['watcher_username'] ?? '') === ($settings['watcher_username'] ?? '')
                 && $this->sdk()->scope($current) === $this->sdk()->scope($settings)) {
                 $settings['watcher_password'] = $current['watcher_password'];
+                $settings['proxy_enabled'] = $current['proxy_enabled'] ?? false;
+                $settings['proxy_url'] = $current['proxy_url'] ?? '';
             }
             $account = $this->account($settings);
             $scope = $this->sdk()->scope($settings);
@@ -411,7 +427,8 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
             $selected = $force ? $wanted : $list[(int) ($state['cursor'] ?? 0) % count($list)];
             $settings = $selected['configuration'];
             $ids = $selected['ids'];
-            $credential = $this->credential($settings);
+            // 冲突期间不能继续用任一通道的旧登录态，修正配置后立即重新验证。
+            $credential = count($credentials) === 1 ? $this->credential($settings) : '';
             if (($state['credential'] ?? '') !== $credential) {
                 $state['session'] = [];
                 $state['verified_at'] = 0;
@@ -455,24 +472,25 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
             $error = null;
             $data = ['records' => [], 'limit_reached' => false];
             try {
-                if (count($credentials) !== 1) {
-                    throw new ReceiptCollectionException('configuration_conflict', 600, ['stage' => '账号配置', 'message' => '同一平台账号存在不同密码，请核对通道配置']);
+                if ($credential === '') {
+                    throw new ReceiptCollectionException('configuration_conflict', 600, ['stage' => '账号配置', 'message' => '同一平台账号的密码或代理设置不一致，请核对通道配置']);
                 }
                 $until = min(
                     $deadline,
                     $this->clock->now()->modify('+' . (int) $this->config->get('receipt.account_budget_seconds', 15) . ' seconds'),
                 );
                 $captcha = self::NEEDS_CAPTCHA ? $this->settings->values('captcha') : [];
-                if (($state['session']['scope'] ?? '') !== $this->sdk()->scope($settings)) {
+                $sdk = $this->accountSdk($settings);
+                if (($state['session']['scope'] ?? '') !== $sdk->scope($settings)) {
                     $state['verified_at'] = 0;
                 }
-                $this->sdk()->authenticate($settings, $state['session'], $until, $captcha);
+                $sdk->authenticate($settings, $state['session'], $until, $captcha);
                 $end = $probe ? $this->clock->now()->format('Y-m-d H:i:s') : min($this->clock->now()->format('Y-m-d H:i:s'), max(array_column($eligible, 'expire_at')));
                 $start = $probe ? $this->clock->now()->modify('-10 minutes')->format('Y-m-d H:i:s') : min(array_column($eligible, 'request_at'));
-                $response = $this->sdk()->query($state['session'], $start, $end, $probe ? 1 : 200, $until);
+                $response = $sdk->query($state['session'], $start, $end, $probe ? 1 : 200, $until);
                 // 预登录只验证真实查询成功，不用无关流水判断登录态。
                 $data = [
-                    'records' => $probe ? [] : $this->sdk()->normalizeTransactions($response['rows'], $state['session']),
+                    'records' => $probe ? [] : $sdk->normalizeTransactions($response['rows'], $state['session']),
                     'limit_reached' => $response['limit_reached'],
                 ];
                 if (!$probe) {
@@ -487,8 +505,8 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
                             $pay['pay_type'] === $record['pay_type'] && $pay['pay_amount'] === $record['amount']
                             && $pay['request_at'] <= $record['paid_at'] && $record['paid_at'] < $pay['expire_at']);
                         if ($candidates !== []) {
-                            $detail = $this->sdk()->normalizeDetail(
-                                $this->sdk()->detail($state['session'], $record, $until),
+                            $detail = $sdk->normalizeDetail(
+                                $sdk->detail($state['session'], $record, $until),
                                 $record,
                                 $settings,
                                 $state['session'],
@@ -537,7 +555,10 @@ final class TianquePretranReceiptPayment extends BasePayment implements ReceiptC
     }
     private function credential(array $settings): string
     {
-        return hash('sha256', $settings['watcher_username'] . "\0" . $settings['watcher_password']);
+        return $this->proxies->sessionDigest(
+            $settings['watcher_username'] . "\0" . $settings['watcher_password'],
+            $settings,
+        );
     }
 
     private function accountState(string $account): array

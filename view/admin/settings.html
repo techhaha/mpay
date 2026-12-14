@@ -1,5 +1,5 @@
 {extend name="layouts/admin" /}
-{block name="page_styles"}<link rel="stylesheet" href="/assets/css/settings.css?v=20261028frontend">{/block}
+{block name="page_styles"}<link rel="stylesheet" href="/assets/css/settings.css?v=20261214proxyhelp">{/block}
 {block name="content"}
 <section class="admin-intro"><h1>系统设置</h1><div class="admin-actions"><button id="settings-refresh" type="button" class="layui-btn layui-btn-primary">重新读取</button></div></section>
 <div id="admin-feedback" class="admin-feedback" role="status" aria-live="polite"></div>
@@ -71,7 +71,37 @@
             </div>
         </section>
     </div>
+    <div class="layui-col-md12">
+        <section class="layui-card" aria-labelledby="settings-proxy-title">
+            <div class="layui-card-header" id="settings-proxy-title">网络代理</div>
+            <div class="layui-card-body">
+                <form data-settings-group="proxy" class="layui-form settings-form" lay-filter="settings-proxy" novalidate><fieldset disabled>
+                    <div class="layui-form-item">
+                        <label class="layui-form-label" for="proxy-enabled">全局代理</label>
+                        <div class="layui-input-block"><input id="proxy-enabled" name="proxy_enabled" type="checkbox" lay-skin="switch" title="开启|关闭"></div>
+                    </div>
+                    <div class="layui-form-item" hidden>
+                        <label class="layui-form-label" for="proxy-url">代理地址</label>
+                        <div class="layui-input-block">
+                            <div class="layui-input-wrap"><input id="proxy-url" type="password" name="proxy_url" class="layui-input" maxlength="2048" autocomplete="new-password" lay-affix="eye" aria-describedby="proxy-url-help" placeholder="协议://主机:端口"></div>
+                            <div id="proxy-url-help" class="proxy-help">
+                                <p>按代理服务商提供的协议、IP 或域名和端口填写一个完整地址。支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H。</p>
+                                <dl>
+                                    <dt>无需账号密码</dt><dd><code>http://192.0.2.10:3128</code></dd>
+                                    <dt>需要账号密码</dt><dd><code>http://user:pass@192.0.2.10:3128</code></dd>
+                                </dl>
+                                <p>请替换示例中的地址和端口。需要认证时，把 <code>user</code> 和 <code>pass</code> 换成代理账号和密码。</p>
+                                <p>账号或密码中的特殊字符需做 URL 编码。例如密码 <code>p@ss</code> 填成 <code>p%40ss</code>，主机前的分隔符 <code>@</code> 保留。点击眼睛图标可核对地址。</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="layui-form-item"><div class="layui-input-block layui-text layui-text-em">开启后，系统所有对外请求均使用该代理，插件自定义代理优先。</div></div>
+                    <div class="layui-form-item"><div class="layui-input-block"><button type="submit" class="layui-btn" aria-label="保存网络代理" disabled>保存</button><span data-form-status role="status" aria-live="polite"></span></div></div>
+                </fieldset></form>
+            </div>
+        </section>
+    </div>
 </div>
 <details class="layui-card admin-details"><summary class="layui-card-header">站点信息</summary><div class="layui-card-body"><span id="settings-origin"></span><p class="admin-hint">支持多个访问域名，无需保存固定站点网址。</p></div></details>
 {/block}
-{block name="scripts"}<script src="/assets/js/admin-settings.js?v=20261028frontend"></script>{/block}
+{block name="scripts"}<script src="/assets/js/admin-settings.js?v=20261214global"></script>{/block}

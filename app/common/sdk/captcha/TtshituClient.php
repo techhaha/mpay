@@ -13,9 +13,7 @@ use JsonException;
 /** 图鉴单次识别；使用官方支持的 HTTPS，不自动重试，不处理平台登录。 */
 final class TtshituClient
 {
-    public function __construct(private readonly HttpClient $http)
-    {
-    }
+    public function __construct(private readonly HttpClient $http) {}
 
     /** 仅在需要验证码登录时、获取验证码前调用；空配置不发起网络请求。 */
     public function assertConfigured(array $settings): void

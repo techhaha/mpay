@@ -13,6 +13,7 @@ use app\repository\payment\config\PaymentPluginConfRepository;
 use app\repository\payment\trade\PayOrderRepository;
 use app\service\payment\plugin\PaymentPluginFactoryService;
 use app\service\payment\receipt\PayOrderCallbackService;
+use app\service\system\config\ProxyConfigService;
 use app\service\system\runtime\RuntimeStatusService;
 use PDOException;
 use RuntimeException;
@@ -43,6 +44,7 @@ final class ReceiptWatcherService
         private readonly Config $config,
         private readonly SafeLogger $logger,
         private readonly RuntimeStatusService $runtime,
+        private readonly ProxyConfigService $proxies,
     ) {}
 
     /**
@@ -55,6 +57,7 @@ final class ReceiptWatcherService
         if ($limit < 1 || $limit > 1000) {
             throw new UnexpectedValueException('监听批次上限无效');
         }
+        $this->proxies->beginRound();
         $counts = ['queried' => 0, 'verified' => 0, 'matched' => 0, 'failed' => 0];
         $upper = $this->orders->collectionUpperId();
         $since = $this->clock

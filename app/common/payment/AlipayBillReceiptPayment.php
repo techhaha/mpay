@@ -9,7 +9,9 @@ use app\common\constant\ApiResponseConstant;
 use app\common\constant\TradeConstant;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\sdk\alipay\AlipayBillClient;
+use app\common\sdk\alipay\AlipaySigner;
 use app\common\util\Clock;
+use app\common\util\HttpClient;
 use app\common\util\Money;
 use app\common\util\SafeLogger;
 use app\exception\BusinessException;
@@ -19,6 +21,7 @@ use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentChannelRepository;
 use app\repository\payment\trade\BizOrderRepository;
 use app\repository\payment\trade\PayOrderRepository;
+use app\service\system\config\ProxyConfigService;
 use DateTimeImmutable;
 use LogicException;
 use RuntimeException;
@@ -35,7 +38,7 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
     protected array $paymentInfo = [
         'code' => 'alipay_bill_receipt',
         'name' => '支付宝账单收款',
-        'version' => '1.0.0',
+        'version' => '1.1.0',
         'pay_types' => ['alipay'],
         'config_schema' => [
             [
@@ -132,6 +135,7 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
                 'validate' => [0 => 'string', 'length' => [1, 4096]],
                 'secret' => true,
             ],
+            ...ProxyConfigService::FIELDS,
         ],
     ];
 
@@ -140,7 +144,9 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
         private readonly BizOrderRepository $businessOrders,
         private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
-        private readonly AlipayBillClient $client,
+        private readonly HttpClient $http,
+        private readonly ProxyConfigService $proxies,
+        private readonly AlipaySigner $signer,
         private readonly Cache $cache,
         private readonly Config $config,
         private readonly SafeLogger $logger,
@@ -540,7 +546,7 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
                 ($current['bill_user_id'] ?? null) === $settings['bill_user_id']
             ) {
                 foreach (
-                    ['app_id', 'private_key', 'alipay_public_key', 'app_auth_token']
+                    ['app_id', 'private_key', 'alipay_public_key', 'app_auth_token', 'proxy_enabled', 'proxy_url']
                     as $field
                 ) {
                     if (array_key_exists($field, $current)) {
@@ -553,6 +559,7 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
             $key = hash('sha256', $this->getCode() . ':' . $settings['bill_user_id']);
             $groups[$key]['channels'][(string) $id] = $channel;
             $groups[$key]['settings'] ??= $settings;
+            $groups[$key]['proxies'][$this->proxies->effective($settings)] = true;
         }
         ksort($groups);
         $store = $this->cache->store('receipt');
@@ -616,6 +623,13 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
                     'error' => null,
                 ];
                 try {
+                    if (count($group['proxies']) !== 1) {
+                        throw new ReceiptCollectionException('configuration_conflict', null, [
+                            'stage' => '账号配置', 'message' => '同一账单账号的代理设置不一致，请核对通道配置',
+                        ]);
+                    }
+                    $http = $this->proxies->client($this->http, $group['settings']);
+                    $client = new AlipayBillClient($http, $this->clock, $this->signer);
                     $settings = array_intersect_key(
                         $group['settings'],
                         array_flip([
@@ -629,7 +643,7 @@ final class AlipayBillReceiptPayment extends BasePayment implements ReceiptColle
                     if (($settings['app_auth_token'] ?? '') === '') {
                         unset($settings['app_auth_token']);
                     }
-                    $data = $this->client->query($settings, $from, $to, $until);
+                    $data = $client->query($settings, $from, $to, $until);
                     $batch['records'] = $this->normalizeBill($data, ['from' => $from, 'to' => $to]);
                     $batch['limit_reached'] = $data['limit_reached'];
                     $state['failures'] = 0;

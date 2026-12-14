@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace app\service\system\config;
 
 use app\common\constant\ApiResponseConstant;
+use app\common\util\HttpClient;
 use app\exception\BusinessException;
 use think\Validate;
 
@@ -20,12 +21,15 @@ final class SystemConfigValidator extends Validate
         'about_enabled' => ['require', 'jsonInteger', 'in' => [0, 1]],
         'ttshitu_username' => ['requireString', 'max' => 128],
         'ttshitu_password' => ['requireString', 'max' => 256],
+        'proxy_enabled' => ['require', 'jsonInteger', 'in' => [0, 1]],
+        'proxy_url' => ['requireProxy'],
     ];
     protected $scene = [
         'payment_defaults' => ['order_valid_seconds'],
         'maintenance' => ['technical_log_days'],
         'page_display' => ['home_enabled', 'about_enabled'],
         'captcha' => ['ttshitu_username', 'ttshitu_password'],
+        'proxy' => ['proxy_enabled', 'proxy_url'],
     ];
 
     /** @return list<string> 只由本程序固定的组名组成，调用者不能按请求拼接数据库键。 */
@@ -74,6 +78,17 @@ final class SystemConfigValidator extends Validate
     protected function jsonInteger(mixed $value): bool
     {
         return is_int($value);
+    }
+
+    /** 关闭后输入框隐藏，留存的地址不参与选路或阻止关闭。 */
+    protected function requireProxy(mixed $value, mixed $rule, array $data): bool|string
+    {
+        if (!is_string($value) || strlen($value) > 2048) {
+            return false;
+        }
+        return $data['proxy_enabled'] === 0 || HttpClient::validProxy($value)
+            ? true
+            : '请填写包含协议、主机和端口的有效代理地址';
     }
 
     /** 允许空字符串；require 前缀使框架对 null/空串也执行类型检查，不按具体配置项分支。 */

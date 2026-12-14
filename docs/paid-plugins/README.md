@@ -1,13 +1,13 @@
 # 动态码插件维护与交付
 
-动态码插件的安装、配置、图鉴/GMP、采集和故障排查见[动态码收款插件使用说明](../wiki/V1-34-动态码收款插件.md)。仅 `premium_sdk/` 是当前私有内容；PHP 插件入口、公共支持、根 Composer 配置及全部文档均在两个分支保持一致，可以随 `v1` 发布。
+动态码插件的安装、配置、图鉴/GMP、采集和故障排查见[动态码收款插件使用说明](../wiki/V1-34-动态码收款插件.md)。`v1` 维护公开 PHP 入口、公共支持、根 Composer 映射和受 Git 管理的公开文档。内部研发文档、历史档案与协作资料仅在公共工作树本地维护，不同步或发布。插件分支的私有目录为 `premium_sdk/`。
 
 ## 配套要求
 
 | 内容 | 约定 |
 | --- | --- |
 | PHP 入口 | 随公共 V1 提供；各入口独立编号，兼容关系以[插件说明](../wiki/V1-34-动态码收款插件.md#安装-mpay-premium-扩展)与配套文件为准 |
-| 扩展 | MPAY Premium / SDK API 3；收钱吧小店最低要求 1.3.0，其他入口按插件要求核对；模块名 typephp_mpay_premium，文件名 mpay_premium.so |
+| 扩展 | MPAY Premium，模块 `typephp_mpay_premium`，文件 `mpay_premium.so`。接口代际见 `native_sdk.api_version`，每个插件的最低扩展版本见 [delivery.json](delivery.json) 中的 `plugins[].min_native_version` |
 | 二进制目标 | Linux x86-64、PHP 8.4 NTS 非调试版、Zend Module API 20240924；不以源码 PHP 8.4+ 要求扩大二进制兼容范围 |
 | 构建来源 | 交付包 build_info.json 记录 source_commit、public_commit、源码摘要和构建信息 |
 | 客户操作 | [扩展安装](../wiki/V1-34-动态码收款插件.md#安装-mpay-premium-扩展) → [平台参数](../wiki/V1-34-动态码收款插件.md#配置各平台) → 预登录 → 真实付款及商户通知核对 |
@@ -20,7 +20,7 @@
 
 | 工作目录 | 固定分支 | 维护范围 |
 | --- | --- | --- |
-| 项目主目录 | `v1` | 除 `premium_sdk/` 外的项目源码与文档，包括公开 PHP 入口和根 Composer 配置 |
+| 项目主目录 | `v1` | 维护公共源码与公开文档。本地研发资料在这里单独保留 |
 | 主目录下 `runtime/worktrees/notify-private-20261028` | `codex/dynamic-receipt-plugins` | 与 `v1` 相同的公共内容，另维护私有 `premium_sdk/` |
 
 两个目录共享 Git 提交、分支和历史，工作区与暂存区独立；未提交修改不会自动同步。现有工作树直接在编辑器打开，不重复创建或克隆。VS Code 提示分支已在另一工作树签出时，打开该工作树即可，不表示代码丢失或已上传。
@@ -29,7 +29,7 @@
 
 - **`codex/dynamic-receipt-plugins` 仅留本地，不设远程上游，也不推送到任何远程仓库。** “同步仓库”默认仅发布公共 `v1`，不得使用插件分支的“发布 Branch”。具体发布检查以根 `AGENTS.md` 为准。
 - PHP 入口是公开适配层，在 `v1` 维护；插件开发中改到 `premium_sdk/` 之外的内容也应回到公共源，不保留永久分支差异。根 Composer 的 `mpay\premium\` 映射同样属于共同配置，声明映射不会包含 SDK 源码或新增依赖。
-- 日常共同代码和文档在公共工作树维护，按授权独立提交后单向合入插件分支。禁止将插件分支整体反向合入 `v1`，避免私有 SDK 及其历史进入公共提交链。
+- 公共文件在 `v1` 维护，按授权独立提交后单向合入插件分支。禁止将插件分支整体反向合入 `v1`，避免私有 SDK 及其历史进入公共提交链。
 - 用户明确要求同步未提交内容时，先备份并逐文件核对双方改动，再对齐工作区；不能覆盖独有修改或借同步自动提交。工作区对齐不移动分支 HEAD，不能报告成 Git 提交已经合并。
 - `.env`、vendor、runtime、数据库和 Git 元数据不属于项目源码同步范围。本地代理交接资料仍以公共根目录为维护入口，不重复维护两套 AGENTS.md。
 
@@ -46,7 +46,7 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 
 ## 文件与依赖
 
-`delivery.json` 定义配套扩展的版本、目标环境、文件清单和插件依赖。发布时须与 project.yml、插件最低版本及实际包内 build_info.json 一致；安装包的来源和摘要以该包的构建资料为准。
+[delivery.json](delivery.json) 的 `native_sdk.version` 是本次配套扩展版本，应与 project.yml 及该包的 build_info.json 一致。`plugins[].min_native_version` 是入口允许的最低版本，可以低于配套版本。核对扩展时还要检查 SDK API、PHP 环境、依赖及授权。
 
 `delivery.json` 的 `plugins[].files` 是随 `v1` 提供的明文入口，不再属于保密清单。使用收费功能仍须安装 `native_sdk` 中与目标环境匹配的二进制包并填写授权码。`private_sdk_source`、`native_sdk.private_shared_sources` 和 `private_roots` 只描述私有 SDK，不是客户源码包文件。`public_support` 和 `crypto` 由基础版提供；未安装收费扩展仍可读取插件说明，实际使用由入口既有环境检查提示，不影响免费插件。
 
@@ -56,12 +56,9 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 
 ## 维护检查
 
-- 每次发布前后用 `git ls-remote` 核对两端公共 `v1` 为预定提交、本地插件分支不存在。发现违规远程分支立即停止发布并报告；删除仍须用户明确授权并先保留本地提交。
-- 只明确推送 `refs/heads/v1:refs/heads/v1`，禁止推送当前 HEAD、全部分支或全部标签。Wiki 仅从已核对的公共 docs/wiki 发布。
-- 同步后除 `premium_sdk/` 外的项目源码和文档应一致，包括公开入口、composer.json 和 composer.lock；分别记录工作区对齐与 Git 提交合并状态。
-- 公共提交树和可达历史不得包含 `private_roots`。`private_history_paths` 只保留已退役的核心 SDK 路径，防止旧核心代码经历史泄露；公开入口不属于核心 SDK 历史保护清单。
-- `.gitignore` 统一忽略 `/premium_sdk/`，避免公共工作区误加源码。私有分支已跟踪文件仍正常显示修改；新增 SDK 文件只在确认当前为本地插件分支后，按明确文件路径 `git add -f`，不批量强制添加目录或仓库。
-- 两分支都须包含公开入口及公共依赖；只有私有开发工作树包含 SDK 源码。基础版最低 PHP 版本不变，收费功能仍按插件说明要求 PHP 8.4+、匹配扩展及授权。
+- 发布前先记录本地公共目标提交和两个远端各自的当前提交，远端可能落后。核查公共提交树及可达历史，排除 `private_roots` 和 `private_history_paths`，保留公开 PHP 入口。若任一远端存在本地专属分支，立即停止并报告。
+- 普通主仓库发布仅在明确授权后使用 `refs/heads/v1:refs/heads/v1`。发布后用 `git ls-remote` 反查两个远端，确认公共分支等于目标提交、专属分支不存在。保留本地专属分支。Wiki 发布单独授权。
+- 保持 `/premium_sdk/` 的忽略规则。新增私有文件仅在已获暂存授权、确认本地插件分支后按明确路径添加，禁止批量强制添加。
 
 ## 原生 SDK 结构与构建
 
@@ -69,7 +66,7 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 
 构建使用第三方镜像 `tinywan/typephp-linux-x64` 的 v0.9.4 版本，固定镜像摘要为 `sha256:9d615116ea041af964e0ed570d4c13813c3afc79d026eb865b85ac268d3bedaf`。TypePHP v0.9.4 / PHPX v2.9.3 / PHP 8.4.26 NTS / Ubuntu 22.04 / x86-64，具体源码引用和许可随 `build_info.json` 保存。它不是 Swoole 官方 Docker 镜像。升级镜像须重新验证，不使用漂移的 latest 作为发布依据。
 
-修改阶段默认只做语法和静态检查，不随每次修改编译。固定保留构建容器 `mpay_typephp`，源码工作目录挂载到容器 `/work/premium_sdk`；容器启动只保持空闲，不自动编译，不自动删除。需要产出新版 .so 时，先确认容器挂载目录已同步预定源码，再在构建主机执行 `sh premium_sdk/build.sh`。脚本仅通过 docker exec 复用该容器，不创建/删除容器，不安装宿主机工具或修改 PHP 配置。输出 `premium_sdk/dist/php84_linux_x86_64_nts/`，构建目录与产物均不提交 Git。
+仅按明确的构建要求生成扩展。固定容器 `mpay_typephp` 挂载源码到 `/work/premium_sdk`，启动时保持空闲。核对挂载目录、源码摘要和目标版本后，在构建主机执行 `sh premium_sdk/build.sh`。脚本通过 `docker exec` 复用容器，不安装宿主机工具或修改站点 PHP 配置。输出 `premium_sdk/dist/php84_linux_x86_64_nts/`，构建目录和产物均不提交 Git。
 
 同步输入时保留文件的容器可读权限；当前固定容器使用 UID/GID 1000，挂载目录需允许该用户读取源码并写入构建产物，不要将输入改成仅 root 可读。
 

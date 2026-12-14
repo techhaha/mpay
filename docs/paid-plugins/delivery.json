@@ -52,7 +52,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/tianque/Client.php",
-      "sdk_class": "mpay\\premium\\tianque\\Client"
+      "sdk_class": "mpay\\premium\\tianque\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "lakala_jfy_receipt",
@@ -70,7 +71,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/lakala/Client.php",
-      "sdk_class": "mpay\\premium\\lakala\\Client"
+      "sdk_class": "mpay\\premium\\lakala\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "xingyifu_yhk_receipt",
@@ -89,7 +91,8 @@
         "gmp"
       ],
       "private_sdk_source": "premium_sdk/src/xingyifu/Client.php",
-      "sdk_class": "mpay\\premium\\xingyifu\\Client"
+      "sdk_class": "mpay\\premium\\xingyifu\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "fubei_cashier_receipt",
@@ -106,7 +109,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/fubei/Client.php",
-      "sdk_class": "mpay\\premium\\fubei\\Client"
+      "sdk_class": "mpay\\premium\\fubei\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "yeepay_boss_cashier_receipt",
@@ -125,7 +129,8 @@
         "gmp"
       ],
       "private_sdk_source": "premium_sdk/src/yeepay/Client.php",
-      "sdk_class": "mpay\\premium\\yeepay\\Client"
+      "sdk_class": "mpay\\premium\\yeepay\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "shouqianbamall",

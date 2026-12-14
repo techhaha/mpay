@@ -57,6 +57,25 @@ final class Money
         return substr($padded, 0, -2) . '.' . substr($padded, -2);
     }
 
+    /** 单笔支付和退款使用正整数分。统计和允许零值的场景仍使用 assertRange。 */
+    public static function assertPositive(int $cents): void
+    {
+        self::assertRange($cents);
+        if ($cents === 0) {
+            throw new InvalidArgumentException('金额必须大于零');
+        }
+    }
+
+    /** 交给插件的原价和应付金额均为整数分，付款准备只能在原价基础上增加。 */
+    public static function assertPaymentAmounts(int $orderAmount, int $payAmount): void
+    {
+        self::assertPositive($orderAmount);
+        self::assertRange($payAmount);
+        if ($payAmount < $orderAmount) {
+            throw new InvalidArgumentException('应付金额不能低于业务原价');
+        }
+    }
+
     /** @throws InvalidArgumentException 分值小于零或超过统一上限；不负责通道单笔限额。 */
     public static function assertRange(int $cents): void
     {

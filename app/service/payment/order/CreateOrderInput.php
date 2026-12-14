@@ -44,10 +44,9 @@ final readonly class CreateOrderInput
         public ?string $channelId = null,
         public string $submitType = 'page',
     ) {
-        Money::assertRange($amount);
+        Money::assertPositive($amount);
         if (
             !preg_match('/^[1-9][0-9]{0,31}$/D', $pid) ||
-            $amount === 0 ||
             !in_array($submitType, ['page', 'api'], true) ||
             !preg_match('/^[1-9][0-9]*$/D', $appId) ||
             !preg_match('/^[1-9][0-9]*$/D', $credentialVersionId) ||

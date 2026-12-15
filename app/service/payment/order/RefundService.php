@@ -3,11 +3,15 @@ declare(strict_types=1);
 
 namespace app\service\payment\order;
 
+use RuntimeException;
+use Throwable;
+use UnexpectedValueException;
 use app\common\base\BaseService;
 use app\common\constant\ApiResponseConstant as Code;
 use app\common\constant\PaymentResultCode as Result;
 use app\common\constant\RefundConstant as State;
 use app\common\constant\TradeConstant;
+use app\common\dto\payment\RefundRequest;
 use app\common\util\BusinessNumber;
 use app\common\util\Clock;
 use app\common\util\SafeLogger;
@@ -23,9 +27,6 @@ use app\repository\payment\trade\RefundOrderRepository;
 use app\repository\system\AdminUserRepository;
 use app\service\payment\config\PaymentChannelRevisionService;
 use app\service\payment\plugin\PaymentPluginFactoryService;
-use RuntimeException;
-use Throwable;
-use UnexpectedValueException;
 
 /**
  * 退款由原订单插件执行：先持久化唯一请求，再在事务外调用平台，最后记录明确结果。
@@ -179,43 +180,33 @@ final class RefundService extends BaseService
             // 配置和平台单号取自原订单，当前通道换插件/停用不改变退款目标。
             $snapshot = $this->revisions->forOrder($pay);
             $plugin = $this->plugins->initialize($pay['plugin_code'], $snapshot['configuration']);
-            $input = [
-                'refund_no' => $refund['refund_no'],
-                'pay_no' => $pay['pay_no'],
-                'channel_id' => $pay['channel_id'],
-                'refund_amount' => $amount,
-                'chan_order_no' => $pay['channel_order_no'],
-                'chan_trade_no' => $pay['channel_trade_no'],
-                'extra' => $pay['ext_json'],
-            ];
+            $input = new RefundRequest(
+                refundNo: $refund['refund_no'],
+                payNo: $pay['pay_no'],
+                channelId: $pay['channel_id'],
+                refundAmount: $amount,
+                channelOrderNo: $pay['channel_order_no'],
+                channelTradeNo: $pay['channel_trade_no'],
+                pluginData: $pay['plugin_json'] ?? [],
+            );
             // init 只装配参数。只有进入 refund 动作后，异常才可能意味着平台已受理。
             $invoked = true;
             $result = $plugin->refund($input);
             if (
-                ($result['refund_no'] ?? null) !== $refund['refund_no'] ||
-                ($result['pay_no'] ?? null) !== $pay['pay_no'] ||
-                ($result['refund_amount'] ?? null) !== $amount ||
-                !array_key_exists('chan_refund_no', $result) ||
-                ($result['chan_refund_no'] !== null &&
-                    (!is_string($result['chan_refund_no']) ||
-                        $result['chan_refund_no'] === '' ||
-                        strlen($result['chan_refund_no']) > 128)) ||
-                !in_array(
-                    $result['status'] ?? null,
-                    ['success', 'pending', 'unknown', 'failed'],
-                    true,
-                )
+                $result->refundNo !== $refund['refund_no'] ||
+                $result->payNo !== $pay['pay_no'] ||
+                $result->refundAmount !== $amount
             ) {
                 throw new UnexpectedValueException('插件退款结果与原请求不一致');
             }
             // 同一插件结果一次映射状态和诊断码，避免两处分支维护不同步。
-            [$status, $reason] = match ($result['status']) {
+            [$status, $reason] = match ($result->status) {
                 'success' => [State::SUCCESS, Result::REFUND_SUCCESS],
                 'failed' => [State::FAILED, Result::REFUND_FAILED],
                 'pending' => [State::PROCESSING, Result::REFUND_PENDING],
                 'unknown' => [State::UNKNOWN, Result::REFUND_UNKNOWN],
             };
-            $channelNumber = $result['chan_refund_no'];
+            $channelNumber = $result->channelRefundNo;
         } catch (UnsupportedPaymentOperationException) {
             $status = State::FAILED;
             $reason = Result::REFUND_UNSUPPORTED;

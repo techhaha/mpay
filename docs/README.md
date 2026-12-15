@@ -1,37 +1,33 @@
-# MPAY 文档
+# MPAY V1 研发文档
 
-公开使用手册、接口说明和开发指南统一维护在 [Wiki 源文件](wiki/Home.md)。
+这里是 ThinkPHP + Layui 版的研发入口。先判断要处理的业务，再读对应专题。代码行为以目标版本的源码、安装基线和配置为准。
 
-| 阅读目标 | 入口 |
-| --- | --- |
-| 第一次使用，从零开始 | [新手上手路线](wiki/V1-01-开始阅读.md) |
-| 不熟悉服务器和接入概念 | [新手准备](wiki/新手-准备资料与名词.md) · [宝塔建站](wiki/新手-宝塔建站准备.md) |
-| 首次部署和开始收款 | [网页安装四步](wiki/V1-03-安装与环境要求.md) · [第一笔收款](wiki/V1-04-完成第一笔收款.md) |
-| 应用、通道和路由 | [应用](wiki/V1-05-应用与接入凭证.md) · [通道](wiki/V1-06-收款通道与支付方式.md) · [路由](wiki/V1-08-默认路由与轮询策略.md) |
-| 配置后快速核对通道 | [指定通道付款测试](wiki/V1-06-收款通道与支付方式.md#快速测试当前通道) |
-| 动态码免输入插件 | [安装共享扩展](wiki/V1-34-动态码收款插件.md#安装-mpay-premium-扩展) · [五款平台配置](wiki/V1-34-动态码收款插件.md#配置各平台) · [常见问题](wiki/V1-34-动态码收款插件.md#故障排查与边界) |
-| 银行卡转账收款 | [中行、建行、工行公众号监听](wiki/V1-33-银行卡公众号收款.md) |
-| 对接第三方易支付平台 | [平台账号、通道配置与收款核对](wiki/V1-35-易支付平台接入.md) |
-| 日常查单、系统设置与密码 | [订单查询](wiki/V1-09-订单与到账流水.md) · [后台日常操作](wiki/V1-29-后台设置与日常检查.md) |
-| Android 手机监听工具 | [安装与使用](wiki/V1-36-Android监听助手.md) · [客户端协议与构建](wiki/V1-37-Android客户端开发与构建.md) |
-| 接入业务网站 | [接入指南](wiki/V1-15-业务网站接入.md) · [接口参考](wiki/V1-16-易支付V1接口参考.md) |
-| 部署和维护 | [后台任务](wiki/V1-18-部署与后台任务.md) · [备份恢复](wiki/V1-19-备份恢复与域名迁移.md) |
-| 登录与访问保护 | [登录验证码与请求限流](wiki/V1-31-登录验证码与请求限流.md) |
-| 二次开发 | [目录结构](wiki/V1-21-开发环境与目录结构.md) · [插件开发](wiki/V1-23-支付插件开发.md) · [字段规则](wiki/V1-24-config-schema字段规则.md) |
-| 维护边界与变更验收 | [完整业务入口、交易回归和发布规则](wiki/V1-32-业务边界与回归验收.md) |
+## 接手顺序
 
-在线文档：[Gitee Wiki](https://gitee.com/technical-laohu/mpay/wikis/Home) · [GitHub Wiki](https://github.com/techhaha/mpay/wiki)。
+1. 查看当前分支、工作区和目标版本。本地维护环境先读根目录 `AGENTS.md`，再读 `docs/implementation-plan.md`，了解已完成事项、验证范围和风险。
+2. 阅读 `docs/development-standards.md`，按下表定位实现。开发中只更新发生变化的专题。
+3. 提交前核对代码、说明和实际验证结果。历史记录可追溯当时的决策，不代表现网状态。
 
-公开正文的唯一维护源为 docs/wiki；同步方法见 [Wiki 工具说明](wiki/tools/README.md)。设计讨论、实现计划、交接和环境验证记录仍保存在 docs 的维护资料中，与面向用户的手册分开。
+## 本地资料地图
 
-## 维护时从哪里查
+下列路径相对于 `docs/`。按仓库现行忽略规则，内部资料只存在于维护工作区。公开源码检出后可直接从右栏定位实现。
 
-- 普通用户先从 Wiki 的[开始阅读](wiki/V1-01-开始阅读.md)进入，按准备、安装、配置、付款核对依次完成。
-- 接入开发以[易支付 V1 接口参考](wiki/V1-16-易支付V1接口参考.md)为准，插件开发以[插件接口](wiki/V1-23-支付插件开发.md)、[字段规则](wiki/V1-24-config-schema字段规则.md)和[主动采集](wiki/V1-25-主动采集与会话协作.md)为准。
-- 系统内部职责、时间和事务规则查[开发环境与目录结构](wiki/V1-21-开发环境与目录结构.md)、[支付数据约定](wiki/V1-22-支付链路与数据约定.md)及[业务边界](wiki/V1-32-业务边界与回归验收.md)。
-- 版本更新和文档组织查[维护约定](wiki/V1-28-版本更新与文档维护.md)，Wiki 检查、导出及本站接口文档生成查[工具说明](wiki/tools/README.md)。
-- 公共版与本地插件版采用同一 Git 仓库的两个工作树；公共代码和共同文档先在 `v1` 维护并提交，再单向合入本地插件分支，维护规则见[双工作树维护约定](wiki/V1-28-版本更新与文档维护.md#公共版与本地插件版的开发维护)，具体命令和交付文件清单保留在源码的 `docs/paid-plugins/README.md`。
+| 任务 | 本地专题 | 代码入口 |
+| --- | --- | --- |
+| 理解项目范围和目录 | `architecture/overview.md`、`architecture/structure.md` | [路由装配](../route/app.php)、[服务层](../app/service/) |
+| 下单、收银台、确认与退款 | `architecture/payment.md` | [订单服务](../app/service/payment/order/) |
+| 应用、通道与轮询 | `architecture/routing.md` | [选路服务](../app/service/payment/routing/) |
+| 消息监听、查账和回调 | `architecture/collection.md` | [采集](../app/service/payment/collection/)、[收款回调](../app/service/payment/receipt/) |
+| 商户通知和任务运行 | `architecture/notification.md`、`architecture/runtime.md` | [商户通知](../app/service/payment/notify/)、[命令注册](../config/console.php) |
+| 数据关系、字典、迁移 | `database/overview.md`、`dictionary.md`、`migrations.md`（同目录） | [安装基线](../database/migrations/)、[安装服务](../app/service/system/install/) |
+| 后端、页面和客户端 | `development/backend.md`、`frontend.md`、`clients.md`（同目录） | [HTTP 入口](../app/http/)、[页面脚本](../public/assets/js/) |
+| 插件实现和表单 | `development/plugins.md`、`development/plugin-config.md` | [接口](../app/common/interface/)、[插件](../app/common/payment/) |
+| 测试、部署、恢复和交付 | `development/testing.md`、`operations/` | [运行配置](../config/)、[命令实现](../app/command/) |
 
-本站 `/docs/` 只用于易支付 V1 接入，由接口参考生成；不要直接修改生成页面。用户操作的完整解决办法保留在所属专题，其他页面用必要的摘要和直达链接引用，不在每篇文末追加同一条变更记录。
+[收费插件维护与交付](paid-plugins/README.md)和[交付清单](paid-plugins/delivery.json)保留独立路径。框架原始说明位于本地 `development/framework-notice.md`，仓库许可见 [LICENSE.txt](../LICENSE.txt)。
 
-本地接手时读取 AGENTS.md 与 `docs/implementation-plan.md` 顶部进度。部署和验证记录只说明当时的环境与范围，不能替代对当前目标站点的实际核对；本地交接文件不作为公开使用教程。
+## 文档边界
+
+- 产品官网和用户教程由独立 VitePress 工程维护。此处记录实现、约束、验证和维护操作。
+- [Wiki 源文件](wiki/Home.md)与[原有工具](wiki/tools/README.md)保留原路径。应用提供的 `/docs/` 是易支付接入页，对应 `public/docs/`，与本目录和独立官网分别维护。
+- 已结束的方案、审查、实施记录在本地 `archive/README.md` 查找。每个现行主题保留一个维护位置，细节通过链接引用。

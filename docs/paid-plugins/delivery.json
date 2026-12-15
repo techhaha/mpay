@@ -5,14 +5,38 @@
     "docs/wiki/V1-18-部署与后台任务.md",
     "docs/wiki/examples/install-README.md",
     "app/common/sdk/captcha/TtshituClient.php",
+    "app/common/util/HttpClient.php",
+    "app/service/system/config/ProxyConfigService.php",
+    "app/service/payment/collection/ReceiptWatcherService.php",
     "app/http/admin/validation/SystemSettingsValidator.php",
     "app/repository/system/SystemConfigRepository.php",
     "app/service/system/config/SystemConfigService.php",
     "app/service/system/config/SystemConfigValidator.php",
     "public/assets/js/admin-settings.js",
+    "public/assets/css/settings.css",
     "view/admin/settings.html",
     "docs/wiki/V1-29-后台设置与日常检查.md",
-    "public/assets/js/cashier-receipt.js",
+    "app/common/base/BasePayment.php",
+    "app/common/util/Money.php",
+    "app/common/validation/PaymentTypeCode.php",
+    "app/common/interface/PaymentInterface.php",
+    "app/common/interface/PaymentOrderInterface.php",
+    "app/common/dto/payment/PaymentConfirmation.php",
+    "app/common/dto/payment/PaymentRequest.php",
+    "app/common/dto/payment/PaymentResult.php",
+    "app/common/dto/payment/RefundRequest.php",
+    "app/common/dto/payment/RefundResult.php",
+    "app/service/payment/plugin/PaymentOrderService.php",
+    "app/service/payment/plugin/PaymentPluginNotifyResultValidator.php",
+    "app/service/payment/plugin/PaymentPluginPayResultValidator.php",
+    "app/service/payment/plugin/PayOrderChannelDispatchService.php",
+    "app/service/payment/receipt/PayOrderCallbackService.php",
+    "app/service/payment/order/PayOrderLifecycleService.php",
+    "app/service/payment/order/RefundService.php",
+    "public/assets/js/cashier/pages.js",
+    "public/assets/js/cashier/pages/qrcode.js",
+    "public/assets/js/cashier/pages/dynamic.js",
+    "public/assets/js/cashier/cashier.js",
     "public/assets/css/cashier.css",
     "view/cashier/index.html",
     "view/cashier/success.html",
@@ -52,7 +76,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/tianque/Client.php",
-      "sdk_class": "mpay\\premium\\tianque\\Client"
+      "sdk_class": "mpay\\premium\\tianque\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "lakala_jfy_receipt",
@@ -70,7 +95,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/lakala/Client.php",
-      "sdk_class": "mpay\\premium\\lakala\\Client"
+      "sdk_class": "mpay\\premium\\lakala\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "xingyifu_yhk_receipt",
@@ -89,7 +115,8 @@
         "gmp"
       ],
       "private_sdk_source": "premium_sdk/src/xingyifu/Client.php",
-      "sdk_class": "mpay\\premium\\xingyifu\\Client"
+      "sdk_class": "mpay\\premium\\xingyifu\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "fubei_cashier_receipt",
@@ -106,7 +133,8 @@
         "typephp_mpay_premium"
       ],
       "private_sdk_source": "premium_sdk/src/fubei/Client.php",
-      "sdk_class": "mpay\\premium\\fubei\\Client"
+      "sdk_class": "mpay\\premium\\fubei\\Client",
+      "min_native_version": "1.2.0"
     },
     {
       "code": "yeepay_boss_cashier_receipt",
@@ -125,7 +153,26 @@
         "gmp"
       ],
       "private_sdk_source": "premium_sdk/src/yeepay/Client.php",
-      "sdk_class": "mpay\\premium\\yeepay\\Client"
+      "sdk_class": "mpay\\premium\\yeepay\\Client",
+      "min_native_version": "1.2.0"
+    },
+    {
+      "code": "shouqianbamall",
+      "files": [
+        "app/common/payment/ShouQianBaMallReceiptPayment.php"
+      ],
+      "requires": [
+        "public_support",
+        "native_sdk"
+      ],
+      "extensions": [
+        "curl",
+        "openssl",
+        "typephp_mpay_premium"
+      ],
+      "private_sdk_source": "premium_sdk/src/shouqianbamall/Client.php",
+      "sdk_class": "mpay\\premium\\shouqianbamall\\Client",
+      "min_native_version": "1.3.0"
     }
   ],
   "presentation": {
@@ -152,7 +199,7 @@
   "native_sdk": {
     "module": "typephp_mpay_premium",
     "file": "mpay_premium.so",
-    "version": "1.2.2",
+    "version": "1.3.0",
     "api_version": 3,
     "php_min": "8.4",
     "validated_target": "php84_linux_x86_64_nts",

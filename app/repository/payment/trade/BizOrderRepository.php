@@ -130,7 +130,7 @@ final class BizOrderRepository extends BaseRepository
             ->all();
     }
 
-    /** 按业务单身份计数，不与支付/流水表联接造成重复；时间范围为左闭右开的上海时区日期。 */
+    /** 按业务单身份计数，避免关联回调历史造成重复；时间范围为左闭右开的上海时区日期。 */
     public function countForApp(string $appId, ?string $from = null, ?string $until = null): int
     {
         $query = $this->model->where('app_id', $appId);
@@ -339,7 +339,7 @@ final class BizOrderRepository extends BaseRepository
     /**
      * 生命周期在已锁定业务单后同步状态及业务金额，不允许改原始下单参数或尝试身份。
      *
-     * @param array{status:int,paid_amount?:int,paid_at?:string,closed_at?:string,failed_at?:string,timeout_at?:string} $changes
+     * @param array{status:int,paid_at?:string,closed_at?:string,failed_at?:string,timeout_at?:string} $changes
      */
     public function saveLifecycle(
         string $bizNo,
@@ -352,7 +352,6 @@ final class BizOrderRepository extends BaseRepository
             !isset($changes['status']) ||
             array_diff(array_keys($changes), [
                 'status',
-                'paid_amount',
                 'paid_at',
                 'closed_at',
                 'failed_at',

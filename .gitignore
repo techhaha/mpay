@@ -19,6 +19,9 @@ Thumbs.db
 !/docs/paid-plugins/README.md
 !/docs/paid-plugins/delivery.json
 /runtime
+# 本地历史资料与交付包，独立于应用运行目录。
+/archive/
+/releases/
 # 根目录部署、测试、诊断及验收工具仅在本地保留，不进入远程源码仓库。
 /tools
 /tests

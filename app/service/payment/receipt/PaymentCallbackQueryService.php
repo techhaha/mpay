@@ -10,7 +10,6 @@ use app\common\util\Money;
 use app\exception\BusinessException;
 use app\model\payment\PayCallbackLog;
 use app\model\payment\PayOrder;
-use app\repository\payment\receipt\ReceiptFlowRepository;
 use app\repository\payment\trade\PayCallbackLogRepository;
 use app\repository\payment\trade\PayOrderRepository;
 use RuntimeException;
@@ -21,7 +20,6 @@ final class PaymentCallbackQueryService extends BaseService
     public function __construct(
         private readonly PayCallbackLogRepository $callbacks,
         private readonly PayOrderRepository $orders,
-        private readonly ReceiptFlowRepository $flows,
     ) {}
 
     public function listing(array $filters, int $page, int $limit): array
@@ -75,25 +73,25 @@ final class PaymentCallbackQueryService extends BaseService
                     [Result::CALLBACK_CONFIRMED, Result::CALLBACK_REPLAYED],
                     true,
                 ) &&
-                $record['event_key'] !== null &&
-                $pay !== null &&
-                $pay['receipt_flow_id'] !== null
+                $record['event_key'] !== null
             ) {
-                $flow = $this->flows->find($pay['receipt_flow_id']);
+                $receipt = $pay['ext_json']['receipt'] ?? null;
                 if (
-                    $flow === null ||
-                    $flow['pay_no'] !== $pay['pay_no'] ||
-                    $flow['event_key'] !== $record['event_key'] ||
-                    $flow['receipt_scope_key'] !== $pay['receipt_scope_key']
+                    $pay === null ||
+                    $pay['event_key'] !== $record['event_key'] ||
+                    $pay['plugin_code'] !== $record['plugin_code'] ||
+                    $pay['channel_id'] !== $record['channel_id'] ||
+                    $pay['receipt_digest'] === null || $pay->receivedAmount() === null ||
+                    !isset($receipt['received_at'])
                 ) {
-                    throw new RuntimeException('成功流水与原支付单不一致');
+                    throw new RuntimeException('成功回调与原支付证据不一致');
                 }
                 $view['evidence'] = [
-                    'amount' => Money::format((int) $flow['amount']),
-                    'paid_at' => $flow['paid_at'],
-                    'received_at' => $flow['received_at'],
-                    'event_key' => $flow['event_key'],
-                    'platform_trade_no' => $flow['platform_trade_no'],
+                    'amount' => Money::format($pay->receivedAmount()),
+                    'paid_at' => $receipt['source_paid_at'] ?? $pay['paid_at'],
+                    'received_at' => $receipt['received_at'],
+                    'event_key' => $pay['event_key'],
+                    'platform_trade_no' => $pay['channel_trade_no'],
                 ];
             }
             return $view;

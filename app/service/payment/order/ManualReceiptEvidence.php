@@ -20,9 +20,8 @@ final readonly class ManualReceiptEvidence
         public ?string $platformTradeNo,
         public string $reference,
     ) {
-        Money::assertRange($receivedAmount);
+        Money::assertPositive($receivedAmount);
         if (
-            $receivedAmount === 0 ||
             trim($reference) === '' ||
             mb_strlen($reference, 'UTF-8') > 1024 ||
             !mb_check_encoding([$reference, $platformTradeNo ?? ''], 'UTF-8') ||

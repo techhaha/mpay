@@ -134,7 +134,7 @@ final class RefundOrderRepository extends BaseRepository
         }
         // 每组只有一个原支付单；MAX 取同一实付值以满足聚合规则，不累计实付金额。
         $received =
-            "MAX(COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(refund_payment.ext_json, '$.personal_receipt.notified_amount')) AS UNSIGNED), 0))";
+            'MAX(COALESCE(refund_payment.received_amount, 0))';
         $settled = 'unknown_amount = 0 AND processing_amount = 0';
         $condition = match ($status) {
             'refund_unknown' => 'unknown_amount > 0',

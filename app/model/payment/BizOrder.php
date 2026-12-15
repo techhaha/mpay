@@ -8,12 +8,11 @@ use think\model\relation\HasOne;
 
 /**
  * 原始收款需求及应用归属；所有业务单按应用和外部订单号幂等。
- * order_amount 和 paid_amount 只表达业务金额，识别偏移不计入业务成功金额。
+ * order_amount 是业务原价，成功金额按成功状态和原价统计，偏移与实收由支付单保存。
  *
  * @property string $biz_no
  * @property string $merchant_order_no 原始外部单号，保留大小写。
  * @property int $order_amount 业务应付金额，分。
- * @property int $paid_amount 已确认业务金额，分。
  * @property string|null $active_pay_no
  * @property string $credential_version_id 下单时冻结的应用密钥版本 ID。
  * @property string $access_token_hash 公开访问凭证的摘要，序列化时隐藏。
@@ -33,7 +32,6 @@ final class BizOrder extends BaseModel
                 'merchant_order_no' => 'string',
                 'subject' => 'string',
                 'order_amount' => 'int',
-                'paid_amount' => 'int',
                 'status' => 'int',
                 'active_pay_no' => 'string',
                 'attempt_count' => 'int',

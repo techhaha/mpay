@@ -3,19 +3,26 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use InvalidArgumentException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
+use app\common\dto\payment\RefundRequest;
+use app\common\dto\payment\RefundResult;
 use app\common\interface\PaymentInterface;
+use app\common\interface\PaymentOrderInterface;
 use app\common\sdk\epay\EpayV1Client;
 use app\common\sdk\epay\EpayV1Signer;
+use app\common\util\Clock;
 use app\common\util\HttpTargetPolicy;
 use app\common\util\Money;
-use app\common\util\Clock;
 use app\exception\BusinessException;
 use app\exception\PaymentDefinitiveException;
 use app\exception\PaymentUncertainException;
+use app\exception\ReceiptMessageException;
 use app\exception\UnsupportedPaymentOperationException;
-use InvalidArgumentException;
 use think\Request;
 use think\Response;
 use think\Validate;
@@ -75,22 +82,31 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
         private readonly Clock $clock,
     ) {}
 
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
+    {
+        return false;
+    }
+
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
     {
         $method = $this->getConfig('pay_method');
         if (!in_array($method, ['submit', 'mapi'], true)) {
             throw new PaymentDefinitiveException('第三方下单方式无效');
         }
+        // 首次 mapi 可能已在上游建单。再次准备只查原单，不能用重复下单的拒绝覆盖原结果。
+        if ($method === 'mapi' && $order->isRetry) {
+            return $this->recoverPayment($order);
+        }
         $parameters = [
             'pid' => $this->configuration['pid'],
-            'type' => $order['pay_type_code'],
-            'out_trade_no' => $order['pay_no'],
-            'notify_url' => $order['notify_url'],
+            'type' => $order->payType,
+            'out_trade_no' => $order->payNo,
+            'notify_url' => $order->notifyUrl,
             // 回到本地收银台继续查询；浏览器回跳不确认成功，也不绕过原商户通知责任。
-            'return_url' => $order['return_url'],
+            'return_url' => $order->returnUrl,
             // 建单入口已按协议截断并冻结商品名；转发时使用原单值。
-            'name' => $order['subject'],
-            'money' => Money::format($order['amount']),
+            'name' => $order->subject,
+            'money' => Money::format($order->orderAmount),
             'sign_type' => 'MD5',
         ];
         if ($method === 'submit') {
@@ -105,11 +121,13 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
                 'pay_params' => ['url' => $url],
             ]);
         }
-        $parameters['clientip'] = $order['client_ip'];
-        $parameters['device'] = $order['_env'];
+        $parameters['clientip'] = $order->clientIp;
+        $parameters['device'] = $order->device;
         $parameters['sign'] = $this->signer->sign($parameters, $this->configuration['key']);
         $data = $this->client->request($this->configuration['gateway'], 'mapi.php', $parameters);
-        $this->assertAccepted($data, 1);
+        if ($data['code'] !== 1) {
+            throw new PaymentDefinitiveException($this->responseError($data));
+        }
         if (!$this->reference($data['trade_no'] ?? null)) {
             throw new PaymentUncertainException('第三方下单响应缺少平台订单号');
         }
@@ -161,27 +179,44 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
     /**
      * 两种准备方式共用标准 pending 结果；仅上游实际返回订单号时记录，材料不代表已付款。
      *
-     * @param array<string,mixed> $order 原支付单参数。
      * @param array{pay_page:string,pay_params:array<string,mixed>} $presentation 公开付款材料。
-     * @return array<string,mixed>
      */
     private function pendingResult(
-        array $order,
+        PaymentRequest $order,
         string $action,
         ?string $channelOrderNo,
         array $presentation,
-    ): array {
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => $channelOrderNo,
-            'chan_trade_no' => null,
-            'pay_type' => $order['pay_type_code'],
-            'pay_product' => 'epay_v1',
-            'pay_action' => $action,
-            'presentation' => $presentation,
-        ];
+    ): PaymentResult {
+        return PaymentResult::pending(
+            $order->payNo, $order->payType, 'epay_v1', $action, $presentation, $channelOrderNo,
+        );
+    }
+
+    private function recoverPayment(PaymentRequest $order): PaymentResult
+    {
+        try {
+            $result = $this->query([
+                'pay_no' => $order->payNo,
+                'pay_type' => $order->payType,
+                'order_amount' => $order->orderAmount,
+            ]);
+        } catch (BusinessException) {
+            throw new PaymentUncertainException('第三方查单未能核实原付款，保留原单');
+        }
+        if ($result['status'] !== 'success') {
+            throw new PaymentUncertainException('上游订单尚未支付，等待原单确认');
+        }
+        return PaymentResult::success(new PaymentConfirmation(
+            payNo: $result['pay_no'],
+            payType: $result['pay_type'],
+            orderAmount: $result['order_amount'],
+            receivedAmount: $result['received_amount'],
+            paidAt: $result['paid_at'],
+            channelOrderNo: $result['chan_order_no'],
+            channelTradeNo: null,
+            eventKey: null,
+            raw: $result['raw'],
+        ));
     }
 
     /** 按本地支付号查原平台订单；查询失败只表示状态未知，不作为付款被拒绝的证据。 */
@@ -208,19 +243,13 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
         ) {
             throw new PaymentUncertainException('第三方查询响应的订单身份或状态无效');
         }
-        $result = $this->paymentResult($data, $this->clock->now()->format('Y-m-d H:i:s'));
-        if (
-            $result['pay_type'] !== $order['pay_type_code'] ||
-            $result['paid_amount'] !== $order['amount']
-        ) {
+        $amount = $this->validatedAmount($data);
+        if ($data['type'] !== $order['pay_type'] || $amount !== $order['order_amount']) {
             throw new PaymentUncertainException('第三方查询响应与原订单金额或方式不一致');
         }
-        if ((int) $data['status'] === 0) {
-            $result['status'] = 'pending';
-            $result['paid_amount'] = null;
-            $result['received_amount'] = null;
-            $result['paid_at'] = null;
-        } elseif (isset($data['endtime']) && $data['endtime'] !== '') {
+        $paid = (int) $data['status'] === 1;
+        $paidAt = $this->clock->now()->format('Y-m-d H:i:s');
+        if ($paid && isset($data['endtime']) && $data['endtime'] !== '') {
             if (
                 !(new Validate())
                     ->rule(['endtime' => ['require', 'dateFormat' => 'Y-m-d H:i:s']])
@@ -228,40 +257,59 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
             ) {
                 throw new PaymentUncertainException('第三方查询响应的付款时间无效');
             }
-            $result['paid_at'] = $data['endtime'];
+            $paidAt = $data['endtime'];
         }
-        return $result;
-    }
-
-    public function close(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
+        return [
+            'status' => $paid ? 'success' : 'pending',
+            'pay_no' => $data['out_trade_no'],
+            'pay_type' => $data['type'],
+            'order_amount' => $amount,
+            'received_amount' => $paid ? $amount : null,
+            'paid_at' => $paid ? $paidAt : null,
+            'chan_order_no' => $data['trade_no'],
+            'chan_trade_no' => null,
+            'event_key' => null,
+            // 查单只保留证明支付所需的响应字段，避免附带账号资料或其他扩展。
+            'raw' => array_intersect_key($data, array_flip([
+                'code', 'pid', 'trade_no', 'out_trade_no', 'type', 'money', 'status', 'endtime',
+            ])),
+        ];
     }
 
     /**
      * 按 V1 将 act 放在 URL、凭证及退款参数放在 POST 表单。
      * 平台未提供退款请求幂等号；公共退款认领保留，网络未知时不得自动再次调用。
      */
-    public function refund(array $order): array
+    public function refund(RefundRequest $order): RefundResult
     {
         $data = $this->client->request($this->configuration['gateway'], 'api.php?act=refund', [
             'pid' => $this->configuration['pid'],
             'key' => $this->configuration['key'],
-            'out_trade_no' => $order['pay_no'],
-            'money' => Money::format($order['refund_amount']),
+            'out_trade_no' => $order->payNo,
+            'money' => Money::format($order->refundAmount),
         ]);
-        $this->assertAccepted($data, 0);
-        return [
-            'status' => 'success',
-            'refund_no' => $order['refund_no'],
-            'pay_no' => $order['pay_no'],
-            'refund_amount' => $order['refund_amount'],
-            'chan_refund_no' => null,
-        ];
+        // V1 成功码仍为 0。MPAY 的非成功响应可额外说明处理中或未知，不能释放这部分额度。
+        $status = $data['code'] === 0 ? 'success' : match ($data['refund_status'] ?? null) {
+            0, '0' => 'pending',
+            3, '3' => 'unknown',
+            default => throw new PaymentDefinitiveException($this->responseError($data)),
+        };
+        // 上游编号是可选引用。保留字符串前导零，JSON 整数转成十进制文本。
+        $number = $data['refund_no'] ?? null;
+        if (is_int($number)) {
+            $number = (string) $number;
+        }
+        if (is_string($number) && trim($number) === '') {
+            $number = null;
+        }
+        if ($number !== null && !is_string($number)) {
+            throw new PaymentUncertainException('第三方退款编号格式无效');
+        }
+        return new RefundResult($order->refundNo, $order->payNo, $order->refundAmount, $status, $number);
     }
 
     /** GET 使用实际 URL 的 query，避开伪静态注入参数；POST 只读表单，不合并两种输入。 */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
         if (!($payload instanceof Request)) {
             throw new UnsupportedPaymentOperationException();
@@ -272,18 +320,15 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
         } elseif ($request->isPost()) {
             $parameters = $request->post();
         } else {
-            throw new BusinessException('第三方通知方法无效', ApiResponseConstant::BAD_REQUEST);
+            throw new ReceiptMessageException('invalid_envelope');
         }
         foreach ($parameters as $value) {
             if (!is_string($value)) {
-                throw new BusinessException(
-                    '第三方通知参数格式无效',
-                    ApiResponseConstant::BAD_REQUEST,
-                );
+                throw new ReceiptMessageException('invalid_envelope');
             }
         }
         if (!$this->signer->verify($parameters, $this->configuration['key'])) {
-            throw new BusinessException('第三方通知签名无效', ApiResponseConstant::FORBIDDEN);
+            throw new ReceiptMessageException('authentication_failed');
         }
         if (
             ($parameters['pid'] ?? null) !== $this->configuration['pid'] ||
@@ -296,7 +341,19 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
                 ApiResponseConstant::FORBIDDEN,
             );
         }
-        return [$this->paymentResult($parameters, $context['received_at'])];
+        // 平台受理订单号不冒充真实交易流水号，协议无付款时间时取本次接收时间。
+        $amount = $this->validatedAmount($parameters);
+        return [new PaymentConfirmation(
+            payNo: $parameters['out_trade_no'],
+            orderAmount: $amount,
+            receivedAmount: $amount,
+            payType: $parameters['type'],
+            channelOrderNo: $parameters['trade_no'],
+            channelTradeNo: null,
+            paidAt: $context['received_at'],
+            eventKey: null,
+            raw: $parameters,
+        )];
     }
 
     /** 平台要求原样纯文本，避免 Accept: application/json 把 success 编码为带引号的 JSON。 */
@@ -310,13 +367,8 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
         return response('fail', 200, ['Content-Type' => 'text/plain; charset=utf-8']);
     }
 
-    /**
-     * 平台 trade_no 是受理订单号，不复制为真实流水号；原参数原样供回调记录使用。
-     * 标准 notify 无付款时间，使用服务提供的本次接收时间；生命周期保留首次确认时间。
-     *
-     * @return array<string,mixed>
-     */
-    private function paymentResult(array $data, string $receivedAt): array
+    /** 查单与回调共用平台字段核验，待付查单不会生成支付成功证据。 */
+    private function validatedAmount(array $data): int
     {
         $valid = (new Validate())
             ->rule([
@@ -339,18 +391,7 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
                 ApiResponseConstant::BAD_REQUEST,
             );
         }
-        return [
-            'status' => 'success',
-            'pay_no' => $data['out_trade_no'],
-            'paid_amount' => $amount,
-            'received_amount' => $amount,
-            'pay_type' => $data['type'],
-            'chan_order_no' => $data['trade_no'],
-            'chan_trade_no' => null,
-            'paid_at' => $receivedAt,
-            'event_key' => null,
-            'raw' => $data,
-        ];
+        return $amount;
     }
 
     private function reference(mixed $value): bool
@@ -360,14 +401,6 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
             strlen($value) <= 128 &&
             mb_check_encoding($value, 'UTF-8') &&
             !preg_match('/[\x00-\x20\x7f]/', $value);
-    }
-
-    /** 下单 code=1，退款 code=0；动作被明确拒绝时抛出确定失败，不用于查询结果。 */
-    private function assertAccepted(array $data, int $successCode): void
-    {
-        if ($data['code'] !== $successCode) {
-            throw new PaymentDefinitiveException($this->responseError($data));
-        }
     }
 
     /** 共用平台错误的脱敏和长度限制；异常类别由当前动作决定。 */

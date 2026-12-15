@@ -41,7 +41,6 @@ final class SafeLogger
         'source',
         'channel_id',
         'plugin_code',
-        'receipt_flow_id',
         'notify_task_id',
         'reason_code',
         'exception_class',
@@ -121,6 +120,25 @@ final class SafeLogger
             $this->exception($error);
         } catch (Throwable) {
             // 日志只承担诊断；存储故障仍由调用方按入口语义处理。
+        }
+    }
+
+    /** 未认证回调按已定位的通道和原因约每分钟提示一次，缓存故障不改变拒绝应答。 */
+    public function callbackRejected(array $notification, string $reason): void
+    {
+        try {
+            $store = Cache::store('access');
+            $key = 'callback.rejected.' . $notification['channel_id'] . '.' . $reason;
+            if ($store->has($key) || !$store->set($key, 1, 60)) {
+                return;
+            }
+            $this->record('receipt.callback_rejected', [
+                'channel_id' => $notification['channel_id'],
+                'plugin_code' => $notification['plugin_code'],
+                'reason_code' => $reason,
+            ], 'warning');
+        } catch (Throwable) {
+            // 辅助诊断失败时不重试写日志。
         }
     }
 

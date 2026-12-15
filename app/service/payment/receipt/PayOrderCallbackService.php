@@ -3,37 +3,39 @@ declare(strict_types=1);
 
 namespace app\service\payment\receipt;
 
+use InvalidArgumentException;
+use PDOException;
+use RuntimeException;
+use Throwable;
+use UnexpectedValueException;
 use app\common\base\BaseService;
 use app\common\constant\ApiResponseConstant;
 use app\common\constant\PaymentResultCode as Result;
 use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
 use app\common\interface\PaymentInterface;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\util\Clock;
 use app\common\util\SafeLogger;
 use app\exception\BusinessException;
 use app\exception\ReceiptCollectionException;
+use app\exception\ReceiptMessageException;
 use app\exception\UnsupportedPaymentOperationException;
 use app\model\payment\PayOrder;
 use app\repository\payment\config\PaymentCatalogRepository;
 use app\repository\payment\config\PaymentChannelRepository;
 use app\repository\payment\config\PaymentPluginConfRepository;
-use app\repository\payment\receipt\ReceiptFlowRepository;
 use app\repository\payment\trade\PayCallbackLogRepository;
 use app\repository\payment\trade\PayOrderRepository;
 use app\service\payment\config\PaymentChannelRevisionService;
 use app\service\payment\order\PayOrderLifecycleService;
+use app\service\payment\plugin\PaymentOrderService;
 use app\service\payment\plugin\PaymentPluginFactoryService;
 use app\service\payment\plugin\PaymentPluginNotifyResultValidator;
 use app\service\system\runtime\RuntimeStatusService;
-use InvalidArgumentException;
-use PDOException;
-use RuntimeException;
-use think\db\exception\DbException;
 use think\Request;
 use think\Response;
-use Throwable;
-use UnexpectedValueException;
+use think\db\exception\DbException;
 
 /**
  * 消息/采集入口共用的回调编排：插件定位及解析 → 服务校验 → 生命周期提交订单及通知责任。
@@ -52,7 +54,6 @@ final class PayOrderCallbackService extends BaseService
         private readonly PayCallbackLogRepository $callbackLogs,
         private readonly Clock $clock,
         private readonly PayOrderRepository $orders,
-        private readonly ReceiptFlowRepository $flows,
         private readonly ReceiptRecordValidator $records,
         private readonly PaymentPluginNotifyResultValidator $results,
         private readonly SafeLogger $logger,
@@ -75,39 +76,33 @@ final class PayOrderCallbackService extends BaseService
         if (!preg_match('/^[a-f0-9]{32}$/D', $requestId)) {
             throw new InvalidArgumentException('回调请求编号无效');
         }
+        if (
+            !preg_match('/^(?:[1-9][0-9]{0,19}|P[0-9]{19})$/D', $identifier) ||
+            strlen($request->getInput()) + strlen($request->url()) > 65536
+        ) {
+            throw new BusinessException('来源入口参数无效', ApiResponseConstant::BAD_REQUEST);
+        }
+        // 定位来源后才开始记录回调。支付号使用原单快照，不依赖当前通道。
+        $receivedAt = $this->clock->now();
+        $pay = str_starts_with($identifier, 'P')
+            ? $this->orders->find($identifier) ??
+                throw new BusinessException('来源支付单不存在', ApiResponseConstant::NOT_FOUND)
+            : null;
+        $channel =
+            $pay === null
+                ? $this->channels->find($identifier) ??
+                    throw new BusinessException('来源通道不存在', ApiResponseConstant::NOT_FOUND)
+                : null;
+        $channelId = $pay === null ? $identifier : $pay['channel_id'];
         $notification = [
             'request_id' => $requestId,
-            'channel_id' => null,
-            'plugin_code' => null,
-            'pay_no' => null,
-            'received_at' => $this->clock->now()->format('Y-m-d H:i:s'),
+            'channel_id' => $channelId,
+            'plugin_code' => $pay === null ? $channel['plugin_code'] : $pay['plugin_code'],
+            'pay_no' => $pay === null ? null : $pay['pay_no'],
+            'received_at' => $receivedAt->format('Y-m-d H:i:s'),
         ];
         $plugin = null;
         try {
-            if (
-                !preg_match('/^(?:[1-9][0-9]{0,19}|P[0-9]{19})$/D', $identifier) ||
-                strlen($request->getInput()) + strlen($request->url()) > 65536
-            ) {
-                throw new BusinessException('来源入口参数无效', ApiResponseConstant::BAD_REQUEST);
-            }
-            $pay = str_starts_with($identifier, 'P')
-                ? $this->orders->find($identifier) ??
-                    throw new BusinessException('来源支付单不存在', ApiResponseConstant::NOT_FOUND)
-                : null;
-            $channelId = $pay === null ? $identifier : $pay['channel_id'];
-            // 支付号回调使用原单冻结配置，只有通道 ID 入口读取当前通道。
-            $channel =
-                $pay === null
-                    ? $this->channels->find($channelId) ??
-                        throw new BusinessException(
-                            '来源通道不存在',
-                            ApiResponseConstant::NOT_FOUND,
-                        )
-                    : null;
-            $notification['channel_id'] = $channelId;
-            $notification['plugin_code'] =
-                $pay === null ? $channel['plugin_code'] : $pay['plugin_code'];
-            $notification['pay_no'] = $pay === null ? null : $pay['pay_no'];
             $context =
                 $pay === null
                     ? $this->channelContext($channelId, $channel['api_config_id'])
@@ -120,28 +115,43 @@ final class PayOrderCallbackService extends BaseService
             if ($context->payNo !== null) {
                 $input['pay_no'] = $context->payNo;
             }
-            $notificationResult = $plugin->notify($request, $input);
-            if (array_key_exists('listening', $notificationResult)) {
-                if (!is_bool($notificationResult['listening'])) {
+            $results = $plugin->notify(
+                $request,
+                $input,
+                new PaymentOrderService($this->orders, $channelId, $context->pluginCode),
+            );
+            if (array_key_exists('listening', $results)) {
+                if (!is_bool($results['listening'])) {
                     throw new UnexpectedValueException('监听状态必须为布尔值');
                 }
                 if ($context->payNo !== null) {
-                    throw new BusinessException('监听心跳请使用通道通知地址', ApiResponseConstant::BAD_REQUEST);
+                    throw new BusinessException(
+                        '监听心跳请使用通道通知地址',
+                        ApiResponseConstant::BAD_REQUEST,
+                    );
                 }
                 $this->runtime->recordListener(
-                    $channelId,
-                    $context->configurationId,
-                    $context->configurationVersion,
+                    [
+                        'plugin_code' => $context->pluginCode,
+                        'api_config_id' => $context->configurationId,
+                        'config_version' => $context->configurationVersion,
+                        'config_created_at' => $context->configurationCreatedAt,
+                    ],
                     $context->receivedAt->getTimestamp(),
-                    $notificationResult,
+                    $results,
                 );
                 return $plugin->notifySuccess();
             }
-            $results = $this->results->validateList($notificationResult, $context->payNo);
-        } catch (DbException | PDOException $error) {
+            $texts = $this->results->validateBatch($results, $context->payNo);
+        } catch (DbException | PDOException | UnsupportedPaymentOperationException $error) {
             throw $error;
         } catch (Throwable $error) {
-            $this->recordFailure($notification, $error);
+            // 未通过入口认证的请求不写业务表，仍按插件协议应答。
+            if ($error instanceof ReceiptMessageException && $error->isUnauthenticated()) {
+                $this->logger->callbackRejected($notification, $error->reasonCode);
+            } else {
+                $this->recordFailure($notification, $error);
+            }
             return $this->failureReply($plugin, $error);
         }
         if ($results === []) {
@@ -157,8 +167,8 @@ final class PayOrderCallbackService extends BaseService
                 $accepted = $this->confirmResult(
                     $result,
                     $context,
-                    $requestId,
-                    $this->notification($context, $requestId, $result),
+                    $this->notification($context, $requestId, $texts[$result->payNo]),
+                    $pay,
                 );
                 if (!$accepted['matched']) {
                     throw new BusinessException(
@@ -167,12 +177,15 @@ final class PayOrderCallbackService extends BaseService
                     );
                 }
             } catch (DbException | PDOException $error) {
-                if ($failure !== null) {
+                if ($failure !== null && !($failure instanceof BusinessException)) {
                     $this->logger->exception($failure);
                 }
                 throw $error;
+            } catch (BusinessException $error) {
+                // 同批有程序故障时优先上抛，避免被前一笔业务拒绝掩盖。
+                $failure ??= $error;
             } catch (Throwable $error) {
-                if ($failure === null) {
+                if ($failure === null || $failure instanceof BusinessException) {
                     $failure = $error;
                 } else {
                     $this->logger->exception($error);
@@ -234,13 +247,27 @@ final class PayOrderCallbackService extends BaseService
             }
             $events = [];
             $usedTrades = [];
-            foreach (
-                $this->flows->consumed($plugin->getCode(), array_keys($evidence), $trades)
-                as $flow
-            ) {
-                $events[$flow['event_key']] = $flow['pay_no'];
-                if ($flow['platform_trade_no'] !== null) {
-                    $usedTrades[$flow['platform_trade_no']] = $flow['pay_no'];
+            // 已确认事件不可换绑。人工确认只有交易号时，允许同批原单按真实交易号补证。
+            $manual = [];
+            $consumed = $this->orders->consumedReceipts(
+                $plugin->getCode(), array_map('strval', array_keys($evidence)), $trades,
+            );
+            foreach ($consumed as $row) {
+                if ($row['event_key'] !== null) {
+                    $events[$row['event_key']] = $row['pay_no'];
+                }
+                $trade = $row['channel_trade_no'];
+                if ($trade === null) {
+                    continue;
+                }
+                if (
+                    $row['event_key'] === null &&
+                    (int) $row['confirmation_source'] === TradeConstant::CONFIRMATION_MANUAL &&
+                    isset($orders[$row['pay_no']])
+                ) {
+                    $manual[$trade] = $row['pay_no'];
+                } else {
+                    $usedTrades[$trade] = $row['pay_no'];
                 }
             }
             $batch = [];
@@ -265,58 +292,52 @@ final class PayOrderCallbackService extends BaseService
                 );
                 // 候选直接复用本轮调度快照，不能按流水时间扩大到调度范围以外的旧单。
                 // 全部候选供插件检查跨通道歧义；context 仅定位当前通道，不传其他通道配置。
-                $items = $this->results->validateList(
-                    $instance->notify(
-                        [
-                            'records' => $batch,
-                            'orders' => $orders,
-                        ],
-                        [
-                            'channel_id' => $channel['channel_id'],
-                            'received_at' => $receivedAt->format('Y-m-d H:i:s'),
-                        ],
-                    ),
+                $items = $instance->notify(
+                    ['records' => $batch, 'orders' => $orders],
+                    [
+                        'channel_id' => $channel['channel_id'],
+                        'received_at' => $receivedAt->format('Y-m-d H:i:s'),
+                    ],
+                    null,
                 );
+                if (!array_is_list($items) || count($items) + count($results) > count($batch)) {
+                    throw new UnexpectedValueException('插件批量匹配结果无效');
+                }
                 foreach ($items as $item) {
                     if (
-                        ($orders[$item['pay_no']]['channel_id'] ?? null) !==
-                        $channel['channel_id']
+                        !$item instanceof PaymentConfirmation ||
+                        ($orders[$item->payNo]['channel_id'] ?? null) !== $channel['channel_id']
                     ) {
                         throw new UnexpectedValueException('采集通知返回当前通道以外的订单');
                     }
                     $results[] = $item;
                 }
             }
-            if (count($results) > count($batch)) {
-                throw new UnexpectedValueException('插件批量匹配结果无效');
-            }
-            $selected = [];
-            $selectedEvents = [];
+            // 按整批检查，避免同一真实交易号在不同通道各通过一次校验。
+            $texts = $this->results->validateBatch($results);
             foreach ($results as $result) {
-                if ($result['event_key'] === null) {
+                if ($result->eventKey === null) {
                     throw new UnexpectedValueException('采集匹配结果必须包含本批真实流水');
                 }
-                $record = $evidence[$result['event_key']] ?? null;
-                $pay = $orders[$result['pay_no']] ?? null;
+                $record = $evidence[$result->eventKey] ?? null;
+                $pay = $orders[$result->payNo] ?? null;
                 if (
                     $pay === null ||
                     $record === null ||
                     !isset($channels[$pay['channel_revision_id']]) ||
-                    isset($selected[$result['pay_no']]) ||
-                    isset($selectedEvents[$result['event_key']]) ||
-                    isset($events[$result['event_key']]) ||
-                    isset($usedTrades[$result['chan_trade_no'] ?? '']) ||
-                    $result['pay_type'] !== $record['pay_type'] ||
-                    $result['received_amount'] !== $record['amount'] ||
-                    $result['paid_at'] !==
+                    isset($events[$result->eventKey]) ||
+                    isset($usedTrades[$result->channelTradeNo ?? '']) ||
+                    (isset($manual[$result->channelTradeNo]) &&
+                        $manual[$result->channelTradeNo] !== $result->payNo) ||
+                    $result->payType !== $record['pay_type'] ||
+                    $result->receivedAmount !== $record['amount'] ||
+                    $result->paidAt !==
                         ($record['paid_at'] ?? $receivedAt->format('Y-m-d H:i:s')) ||
-                    $result['chan_trade_no'] !== $record['trade_no'] ||
-                    $result['raw'] !== $record['raw']
+                    $result->channelTradeNo !== $record['trade_no'] ||
+                    $result->raw !== $record['raw']
                 ) {
                     throw new UnexpectedValueException('插件返回批次外证据、已消费流水或重复订单');
                 }
-                $selected[$result['pay_no']] = true;
-                $selectedEvents[$result['event_key']] = true;
             }
         } catch (DbException | PDOException $error) {
             throw $error;
@@ -326,7 +347,7 @@ final class PayOrderCallbackService extends BaseService
         }
         $matched = 0;
         foreach ($results as $result) {
-            $pay = $orders[$result['pay_no']];
+            $pay = $orders[$result->payNo];
             $channel = $channels[$pay['channel_revision_id']];
             $context = new ChannelNotifyContext(
                 $channel['channel_id'],
@@ -343,69 +364,57 @@ final class PayOrderCallbackService extends BaseService
                 $matched += (int) $this->confirmResult(
                     $result,
                     $context,
-                    $requestId,
-                    $this->notification($context, $requestId, $result),
+                    $this->notification($context, $requestId, $texts[$result->payNo]),
                 )['matched'];
             } catch (DbException | PDOException $error) {
                 throw $error;
             } catch (Throwable $error) {
-                // 本笔事务已结束；拒绝/故障不算匹配成功，也不能阻断批次里其他订单的独立确认。
-                $this->logger->record(
-                    'receipt.confirmation_rejected',
-                    [
-                        'pay_no' => $pay['pay_no'],
-                        'channel_id' => $channel['channel_id'],
-                        'plugin_code' => $plugin->getCode(),
-                        'trace_no' => $requestId,
-                        'reason_code' =>
-                            $error instanceof BusinessException
-                                ? 'business_rejected'
-                                : 'task_fault',
-                    ],
-                    'warning',
-                );
-                $this->logger->exception($error);
+                // 单笔拒绝已由确认入口记录，普通故障在此报告后继续下一笔。
+                if (!($error instanceof BusinessException)) {
+                    $this->logger->exception($error);
+                }
             }
         }
         return $matched;
     }
 
     /**
-     * 把插件标准数组转换为核心内部证据，并核对服务端授权；插件不构造 ReceiptEvent。
-     *
-     * @internal 仅供付款派发提交已通过 PaymentPluginPayResultValidator 的成功结果。
-     * @param array<string,mixed> $result 标准字段和内部 payload_text 已验证，金额、归属及交易状态仍在此核对。
-     * @return array{flow_id:?string,pay_no:?string,matched:bool,reason:string}
+     * @internal 付款派发直接交付单笔成功证据。已认领的支付单可复用，仍须核对原文、归属和锁内交易事实。
+     * @return array{pay_no:?string,matched:bool,reason:string}
      */
     public function acceptPluginResult(
-        array $result,
+        PaymentConfirmation $result,
         ChannelNotifyContext $context,
         string $requestId,
+        ?PayOrder $pay = null,
     ): array {
         return $this->confirmResult(
             $result,
             $context,
-            $requestId,
-            $this->notification($context, $requestId, $result),
+            $this->notification($context, $requestId, $this->records->rawText($result->raw)),
+            $pay,
         );
     }
 
     /**
      * 消费已经验证的结果；批次先全部验证后逐笔确认，避免再次计算相同流水摘要。
      * 归属、金额、事务和幂等处理与单条通知共用，不减少交易核对条件。
-     * @return array{flow_id:?string,pay_no:?string,matched:bool,reason:string}
+     * @return array{pay_no:?string,matched:bool,reason:string}
      */
     private function confirmResult(
-        array $result,
+        PaymentConfirmation $result,
         ChannelNotifyContext $context,
-        string $requestId,
         array $notification,
+        ?PayOrder $pay = null,
     ): array {
         try {
-            $pay =
-                $this->orders->find($result['pay_no']) ??
+            // 支付号入口和直接确认复用已读原单。这里只用于定位，最终交易事实仍在锁内读取。
+            $pay ??= $this->orders->find($result->payNo) ??
                 throw new BusinessException('通知支付单不存在', ApiResponseConstant::NOT_FOUND);
-            if ($context->payNo !== null && $pay['pay_no'] !== $context->payNo) {
+            if (
+                $pay['pay_no'] !== $result->payNo ||
+                ($context->payNo !== null && $pay['pay_no'] !== $context->payNo)
+            ) {
                 throw new BusinessException(
                     '通知与入口支付单不一致',
                     ApiResponseConstant::FORBIDDEN,
@@ -417,91 +426,60 @@ final class PayOrderCallbackService extends BaseService
             ) {
                 $notification['pay_no'] = $pay['pay_no'];
             }
-            if ($result['event_key'] === null) {
+            if ($result->eventKey === null) {
                 return $this->lifecycle->confirmPayment(
                     $pay,
                     $result,
                     $context,
-                    $requestId,
                     $notification,
                 );
             }
-            $channel = $this->channels->find($pay['channel_id']);
             $revision = $pay->channelRevision;
-            // 首次自动确认仍须命中识别金额；原成功交易的重报/补证据只核对已确认实收。
-            // 这里是入口校验，最终关联及幂等结论仍由生命周期在锁内复核。
-            $confirmed = (int) $pay['status'] === TradeConstant::ORDER_STATUS_SUCCESS;
-            $expectedAmount = $confirmed ? $pay->receivedAmount() : $pay->receiptAmount();
-            $sameEvent =
-                ($pay['ext_json']['personal_receipt']['event_key'] ?? null) ===
-                $result['event_key'];
+            // 此处只核对入口授权。金额、历史实收和事件归属以生命周期锁内读取为准。
             if (
-                $channel === null ||
                 $revision === null ||
                 $revision['api_config_id'] !== $context->configurationId ||
                 $pay['channel_id'] !== $context->channelId ||
                 $pay['receipt_scope_key'] !== $context->scopeKey ||
-                $context->payType !== $result['pay_type'] ||
-                $pay['plugin_code'] !== $context->pluginCode ||
-                $result['paid_amount'] !== $pay->originalAmount() ||
-                $result['received_amount'] !== $expectedAmount ||
-                ($confirmed &&
-                    ($pay['channel_trade_no'] !== $result['chan_trade_no'] ||
-                        ($result['chan_trade_no'] === null && !$sameEvent)))
+                $context->payType !== $result->payType ||
+                $pay['plugin_code'] !== $context->pluginCode
             ) {
                 throw new BusinessException(
-                    '插件通知与订单金额或归属不一致',
+                    '插件通知与订单归属不一致',
                     ApiResponseConstant::FORBIDDEN,
                 );
             }
-            $event = new ReceiptEvent(
-                $pay['receipt_scope_key'],
-                $context->configurationVersion,
-                $result['pay_type'],
-                $result['event_key'],
-                $result['received_amount'],
-                $result['paid_at'],
-                $result['chan_trade_no'],
-                $result['chan_order_no'],
-                $context->pluginCode,
-                $context->pluginVersion,
-                $context->configurationId,
-                $pay['pay_no'],
-            );
-            $accepted = $this->lifecycle->confirmReceipt(
-                $pay,
-                $event,
-                $context->receivedAt,
-                $requestId,
-                $notification,
-            );
+            $accepted = $this->lifecycle->confirmReceipt($pay, $result, $context, $notification);
             if (!$accepted['matched']) {
                 $this->recordDiagnostic(
                     $notification,
                     Result::CALLBACK_REJECTED,
                     $accepted['reason'],
                 );
-                // 确认已返回，日志不进入交易事务；只留受控原因和关联号，不保存未匹配流水。
-                // HTTP、采集及 pay() 成功结果共用此处，不能在只累计 matched 时丢掉拒绝原因。
-                $this->logger->record(
-                    'receipt.confirmation_rejected',
-                    [
-                        'pay_no' => $pay['pay_no'],
-                        'channel_id' => $context->channelId,
-                        'plugin_code' => $context->pluginCode,
-                        'trace_no' => $requestId,
-                        'reason_code' => $accepted['reason'],
-                    ],
-                    'warning',
-                );
+                $this->logConfirmationRejection($notification, $accepted['reason']);
             }
             return $accepted;
         } catch (DbException | PDOException $error) {
             throw $error;
         } catch (Throwable $error) {
             $this->recordFailure($notification, $error);
+            if ($error instanceof BusinessException) {
+                $this->logConfirmationRejection($notification, 'business_rejected');
+            }
             throw $error;
         }
+    }
+
+    /** 确认事务结束后只记已核对的关联号和原因，不记录候选流水。 */
+    private function logConfirmationRejection(array $notification, string $reason): void
+    {
+        $this->logger->record('receipt.confirmation_rejected', [
+            'pay_no' => $notification['pay_no'],
+            'channel_id' => $notification['channel_id'],
+            'plugin_code' => $notification['plugin_code'],
+            'trace_no' => $notification['request_id'],
+            'reason_code' => $reason,
+        ], 'warning');
     }
 
     /** 按原支付单快照装配通知；账号换 KEY、停用或通道换插件不改变旧单验签身份。 */
@@ -509,7 +487,7 @@ final class PayOrderCallbackService extends BaseService
     {
         $snapshot = $this->revisions->forOrder($pay);
         $channel = $snapshot['channel'];
-        $payType = $pay['ext_json']['payment_context']['pay_type'] ?? null;
+        $payType = $pay['ext_json']['pay_type'] ?? null;
         if (!is_string($payType) || $payType !== $this->catalog->typeCode($pay['pay_type_id'])) {
             throw new RuntimeException('原支付单的通知配置快照不一致');
         }
@@ -582,6 +560,7 @@ final class PayOrderCallbackService extends BaseService
                 $payType,
                 $configuration['config_json'],
                 $this->clock->now(),
+                configurationCreatedAt: $configuration['created_at'],
             );
         });
     }
@@ -590,9 +569,8 @@ final class PayOrderCallbackService extends BaseService
     private function notification(
         ChannelNotifyContext $context,
         string $requestId,
-        array $result,
+        string $text,
     ): array {
-        $text = $result['payload_text'];
         return [
             'channel_id' => $context->channelId,
             'plugin_code' => $context->pluginCode,
@@ -635,11 +613,12 @@ final class PayOrderCallbackService extends BaseService
 
     private function failureReply(?PaymentInterface $plugin, Throwable $error): string|Response
     {
-        if ($error instanceof BusinessException) {
-            $this->logger->exception($error);
-            if ($plugin !== null && !($error instanceof UnsupportedPaymentOperationException)) {
-                return $plugin->notifyFail($error->getMessage());
-            }
+        if (
+            $plugin !== null &&
+            $error instanceof BusinessException &&
+            !($error instanceof UnsupportedPaymentOperationException)
+        ) {
+            return $plugin->notifyFail($error->getMessage());
         }
         throw $error;
     }

@@ -168,6 +168,10 @@ final class SystemConfigService extends BaseService
             // 未保存的新装站点直接采用开启默认值，读取页面不补写配置记录。
             'page_display' => ['home_enabled' => 1, 'about_enabled' => 1],
             'captcha' => ['ttshitu_username' => '', 'ttshitu_password' => ''],
+            'proxy' => [
+                'proxy_enabled' => 0,
+                'proxy_url' => '',
+            ],
             default => throw new LogicException('未知系统默认组'),
         };
     }

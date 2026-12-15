@@ -115,7 +115,7 @@ final class PaymentChannelRevisionService extends BaseService
         $revision = $pay->channelRevision;
         $snapshot = $revision['snapshot_json'] ?? [];
         $channel = $snapshot['channel'] ?? [];
-        $receipt = $pay['ext_json']['personal_receipt'] ?? [];
+        $context = $pay['ext_json'] ?? [];
         if (
             $revision === null ||
             $revision['id'] !== $pay['channel_revision_id'] ||
@@ -126,13 +126,14 @@ final class PaymentChannelRevisionService extends BaseService
             ($channel['id'] ?? null) !== $pay['channel_id'] ||
             ($channel['plugin_code'] ?? null) !== $pay['plugin_code'] ||
             ($channel['api_config_id'] ?? null) !== $revision['api_config_id'] ||
+            $pay['receipt_scope_key'] === '' ||
             ($channel['receipt_scope_key'] ?? null) !== $pay['receipt_scope_key'] ||
             !is_int($snapshot['config_version'] ?? null) ||
             $snapshot['config_version'] < 1 ||
             $snapshot['config_version'] !== (int) $revision['config_version'] ||
-            $snapshot['config_version'] !== ($receipt['config_version'] ?? null) ||
+            $snapshot['config_version'] !== ($context['config_version'] ?? null) ||
             !is_string($snapshot['plugin_version'] ?? null) ||
-            $snapshot['plugin_version'] !== ($receipt['plugin_version'] ?? null)
+            $snapshot['plugin_version'] !== ($context['plugin_version'] ?? null)
         ) {
             throw new RuntimeException('原支付单的通道配置快照不一致');
         }

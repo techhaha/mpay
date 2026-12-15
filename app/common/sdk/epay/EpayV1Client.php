@@ -72,7 +72,7 @@ final class EpayV1Client
             throw new PaymentUncertainException('第三方平台返回 HTTP ' . $response->getStatusCode());
         }
         try {
-            $data = json_decode((string) $response->getBody(), true, 32, JSON_THROW_ON_ERROR);
+            $data = json_decode((string) $response->getBody(), true, 32, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
         } catch (JsonException) {
             throw new PaymentUncertainException('第三方平台返回了无效 JSON');
         }

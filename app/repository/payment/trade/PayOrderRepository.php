@@ -19,6 +19,9 @@ use think\facade\Db;
  */
 final class PayOrderRepository extends BaseRepository
 {
+    /** 候选只读稳定交易引用，不把执行令牌或其他核心上下文交给插件。 */
+    private const EXPECTED_TRADE_NO = "JSON_UNQUOTE(JSON_EXTRACT(p.ext_json, '$.execution.expected_trade_no')) AS expected_trade_no";
+
     public function __construct(PayOrder $model)
     {
         parent::__construct($model);
@@ -33,13 +36,13 @@ final class PayOrderRepository extends BaseRepository
     /** @return list<string> 本轮待核对订单引用的插件；不依赖当前通道或插件开关。 */
     public function collectionPlugins(string $since, string $upper): array
     {
-        return $this->collectionQuery($since, $upper)->distinct(true)->column('plugin_code');
+        return $this->collectionQuery($since, $upper)->distinct(true)->column('p.plugin_code');
     }
 
     /**
      * 分页只控制订单取数，不拆分插件的账号查询；通道版本由采集服务合并 ID 后一次批读。
      * 停用通道不取消原订单责任，到期/本地关闭在给定补查范围内仍返回。
-     * @return list<PayOrder> 仅供采集输入映射，ext_json 完整交给插件解释，不用于交易写入。
+     * @return list<PayOrder> 仅供采集输入映射，派发时仅投影标准字段和插件自己的数据，不用于交易写入。
      */
     public function collectionPage(
         string $plugin,
@@ -49,12 +52,15 @@ final class PayOrderRepository extends BaseRepository
         int $limit,
     ): array {
         return $this->collectionQuery($since, $upper)
-            ->where('plugin_code', $plugin)
-            ->where('id', '>', $after)
+            ->join('ma_biz_order b', 'b.biz_no=p.biz_no')
+            ->where('p.plugin_code', $plugin)
+            ->where('p.id', '>', $after)
             ->field(
-                'id,pay_no,channel_id,channel_revision_id,pay_amount,ext_json,request_at,expire_at,created_at',
+                'p.id,p.pay_no,p.channel_id,p.channel_revision_id,p.pay_amount,b.order_amount,p.plugin_json,p.channel_order_no,p.request_at,p.expire_at,p.created_at',
             )
-            ->order('id')
+            ->fieldRaw("JSON_UNQUOTE(JSON_EXTRACT(p.ext_json, '$.pay_type')) AS pay_type")
+            ->fieldRaw(self::EXPECTED_TRADE_NO)
+            ->order('p.id')
             ->limit($limit)
             ->select()
             ->all();
@@ -63,20 +69,20 @@ final class PayOrderRepository extends BaseRepository
     /** 插件发现与订单分页共用状态、补查窗口及本轮上界，避免漏掉停用通道的原单。 */
     private function collectionQuery(string $since, string $upper): Query
     {
-        return $this->model
-            ->whereIn('status', [
+        return $this->model->alias('p')
+            ->whereIn('p.status', [
                 TradeConstant::ORDER_STATUS_CREATED,
                 TradeConstant::ORDER_STATUS_PAYING,
                 TradeConstant::ORDER_STATUS_CLOSED,
                 TradeConstant::ORDER_STATUS_TIMEOUT,
             ])
-            ->whereNotNull('request_at')
-            ->where('expire_at', '>=', $since)
-            ->where('id', '<=', $upper);
+            ->whereNotNull('p.request_at')
+            ->where('p.expire_at', '>=', $since)
+            ->where('p.id', '<=', $upper);
     }
 
     /**
-     * 新建时 pay_amount 为原金额；插件准备后可改为识别金额，原金额及收款证据保存于扩展数据。
+     * 新建时按业务原价初始化应付金额。付款准备后保留该次应付额，实收仅在确认时写入。
      * attempt_no 是数据库固定生成的 1，调用方不能指定第二次尝试。
      * 新支付单不存在时跳过其行锁：先持有 BizOrder 和 ReceiptScope 排他锁再插入，
      * 避免外键共享锁在并发分配时升级死锁。已有单据遵守 BizOrder → PayOrder → ReceiptScope。
@@ -134,9 +140,9 @@ final class PayOrderRepository extends BaseRepository
             ->where('pay_no', $payNo)
             ->field('pay_no,biz_no,status,expire_at,request_at')
             ->fieldRaw(
-                "JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.payment_context.execution.phase')) AS cashier_phase,
-                JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.payment_context.execution.lease_until')) AS cashier_lease_until,
-                JSON_CONTAINS_PATH(ext_json, 'one', '$.presentation') AS cashier_has_presentation",
+                "JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.execution.phase')) AS cashier_phase,
+                JSON_UNQUOTE(JSON_EXTRACT(ext_json, '$.execution.lease_until')) AS cashier_lease_until,
+                (presentation_json IS NOT NULL) AS cashier_has_presentation",
             )
             ->find();
     }
@@ -202,26 +208,29 @@ final class PayOrderRepository extends BaseRepository
     }
 
     /**
-     * 插件在同一通道锁内分页读取有效待付订单；只提供候选，不解释快照中的识别策略。
+     * 插件在通道锁内读取原付款窗口尚未结束的占用。本地关闭仍可能到账，不能提前复用金额或备注。
      * 调用方须在取得通道锁后再开始一致性读取，不对其他订单加锁，避免反向锁序。
-     * @return iterable<PayOrder> 初始化金额是否构成占用，由插件核对准备快照后决定。
+     * @return iterable<PayOrder> 只投影已准备的订单，避免未分配的原价构成占用。
      */
     public function channelPending(string $channelId, string $exceptPayNo, string $now): iterable
     {
         $this->requireTransaction();
         $after = '0';
         do {
-            $rows = $this->model
-                ->where('channel_id', $channelId)
-                ->where('pay_no', '<>', $exceptPayNo)
-                ->whereIn('status', [
+            $rows = $this->model->alias('p')
+                ->join('ma_biz_order b', 'b.biz_no=p.biz_no')
+                ->where('p.channel_id', $channelId)
+                ->where('p.pay_no', '<>', $exceptPayNo)
+                ->whereIn('p.status', [
                     TradeConstant::ORDER_STATUS_CREATED,
                     TradeConstant::ORDER_STATUS_PAYING,
+                    TradeConstant::ORDER_STATUS_CLOSED,
                 ])
-                ->where('expire_at', '>', $now)
-                ->where('id', '>', $after)
-                ->field('id,pay_no,pay_amount,ext_json')
-                ->order('id')
+                ->where('p.expire_at', '>', $now)
+                ->where('p.id', '>', $after)
+                ->whereNotNull('p.plugin_json')
+                ->field('p.id,p.pay_no,p.plugin_code,p.pay_amount,p.plugin_json,b.order_amount')
+                ->order('p.id')
                 ->limit(500)
                 ->select();
             foreach ($rows as $row) {
@@ -235,42 +244,40 @@ final class PayOrderRepository extends BaseRepository
      * 按明确通道、插件、金额及调用插件给出的时间条件提供候选；备注和模式只由插件解释。
      * 本地关闭/超时保留原付款窗口。分页取齐候选，不能截断后宣称唯一。
      * paidUntil 仅用于来源时间具有精度区间的情况；缺省仍按原 paidAt 秒值查询。
-     * 区间与微信消息窗口的交集由银行插件计算，本仓储不解释银行格式。
+     * 消息时间区间由调用方确定，仓储只按原单窗口筛选。
      * @return iterable<PayOrder>
      */
     public function receiptCandidates(
         string $channelId,
         string $plugin,
         int $amount,
-        ?string $paidAt,
-        string $now,
+        string $paidAt,
         ?string $paidUntil = null,
     ): iterable {
-        if ($paidUntil !== null && ($paidAt === null || $paidUntil < $paidAt)) {
+        if ($paidUntil !== null && $paidUntil < $paidAt) {
             throw new InvalidArgumentException('收款候选时间区间无效');
         }
         $after = '0';
         do {
-            $query = $this->model
-                ->where('channel_id', $channelId)
-                ->where('plugin_code', $plugin)
-                ->where('pay_amount', $amount)
-                ->whereIn('status', [
+            $query = $this->model->alias('p')
+                ->join('ma_biz_order b', 'b.biz_no=p.biz_no')
+                ->where('p.channel_id', $channelId)
+                ->where('p.plugin_code', $plugin)
+                ->where('p.pay_amount', $amount)
+                ->whereIn('p.status', [
                     TradeConstant::ORDER_STATUS_CREATED,
                     TradeConstant::ORDER_STATUS_PAYING,
                     TradeConstant::ORDER_STATUS_CLOSED,
                     TradeConstant::ORDER_STATUS_TIMEOUT,
                 ])
-                ->whereNotNull('request_at')
-                ->where('id', '>', $after);
-            if ($paidAt === null) {
-                $query->where('expire_at', '>', $now);
-            } else {
-                $query
-                    ->where('request_at', '<=', $paidUntil ?? $paidAt)
-                    ->where('expire_at', '>', $paidAt);
-            }
-            $rows = $query->order('id')->limit(500)->select();
+                ->whereNotNull('p.request_at')
+                ->whereNotNull('p.plugin_json')
+                ->field('p.id,p.pay_no,p.pay_amount,p.plugin_json,p.request_at,p.expire_at,p.paid_at,p.channel_order_no,b.order_amount')
+                ->fieldRaw(self::EXPECTED_TRADE_NO)
+                ->where('p.id', '>', $after);
+            $query->where('p.request_at', '<=', $paidUntil ?? $paidAt)
+                ->where('p.expire_at', '>', $paidAt);
+            $rows = $query->order('p.id')->limit(500)->select();
             foreach ($rows as $row) {
                 $after = $row['id'];
                 yield $row;
@@ -278,29 +285,52 @@ final class PayOrderRepository extends BaseRepository
         } while (count($rows) === 500);
     }
 
-    /** 事件唯一键先定位已匹配流水，再核对通道；不遍历成功订单的 JSON 事件字段。 */
-    public function successfulForEvent(
-        string $channelId,
-        string $plugin,
-        string $eventKey,
-    ): ?PayOrder {
-        return $this->model
-            ->alias('p')
-            ->join('ma_receipt_flow f', 'f.pay_no=p.pay_no')
-            ->where('f.plugin_code', $plugin)
-            ->where('f.event_key', $eventKey)
-            ->where('p.channel_id', $channelId)
+    /** 仅从原事件绑定恢复订单，不依赖可清理、可重复的回调日志。 */
+    public function successfulForEvent(string $channelId, string $plugin, string $eventKey): ?PayOrder
+    {
+        return $this->model->alias('p')
+            ->join('ma_biz_order b', 'b.biz_no=p.biz_no')
             ->where('p.plugin_code', $plugin)
+            ->where('p.event_key', $eventKey)
+            ->where('p.channel_id', $channelId)
             ->where('p.status', TradeConstant::ORDER_STATUS_SUCCESS)
-            ->field('p.*')
+            ->field('p.pay_no,p.pay_amount,p.plugin_json,p.request_at,p.expire_at,p.paid_at,p.channel_order_no,b.order_amount')
+            ->fieldRaw(self::EXPECTED_TRADE_NO)
             ->find();
     }
 
-    /** 调用插件已持有业务单、支付单及通道锁；只持久化其准备结果，不决定分配策略。 */
-    public function saveReceiptContext(
+    /**
+     * 一批只查一次事件和真实交易号。人工确认也占用真实交易号，未绑定事件时不造事件键。
+     * @return list<PayOrder> 只读身份投影，不用于更新。
+     */
+    public function consumedReceipts(string $plugin, array $events, array $trades): array
+    {
+        if ($events === [] && $trades === []) {
+            return [];
+        }
+        return $this->model
+            ->where('plugin_code', $plugin)
+            ->where('status', TradeConstant::ORDER_STATUS_SUCCESS)
+            ->where(function (Query $query) use ($events, $trades): void {
+                if ($events === []) {
+                    $query->whereIn('channel_trade_no', $trades);
+                    return;
+                }
+                $query->whereIn('event_key', $events);
+                if ($trades !== []) {
+                    $query->whereOr('channel_trade_no', 'in', $trades);
+                }
+            })
+            ->field('event_key,channel_trade_no,pay_no,confirmation_source')
+            ->select()
+            ->all();
+    }
+
+    /** 准备事务已按业务单、支付单、通道依次加锁，识别值由插件分配。 */
+    public function savePreparation(
         string $payNo,
         int $amount,
-        array $extension,
+        array $data,
         string $expiresAt,
         string $now,
     ): void {
@@ -308,7 +338,17 @@ final class PayOrderRepository extends BaseRepository
         $this->model->where('pay_no', $payNo)->update([
             'pay_amount' => $amount,
             'expire_at' => $expiresAt,
-            'ext_json' => json_encode($extension, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'plugin_json' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'updated_at' => $now,
+        ]);
+    }
+
+    /** 中间进度不能反写核心上下文或覆盖收银台材料。 */
+    public function savePluginData(string $payNo, array $data, string $now): void
+    {
+        $this->requireTransaction();
+        $this->model->where('pay_no', $payNo)->update([
+            'plugin_json' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
             'updated_at' => $now,
         ]);
     }
@@ -354,7 +394,7 @@ final class PayOrderRepository extends BaseRepository
     /**
      * 核对真实交易号是否已用于另一笔成功，包括未关联自动流水的人工确认。
      * 调用者已持有范围锁，且此查询前未建立一致性快照；其他确认也受同一范围锁串行化。
-     * 这里不能反向锁其他 PayOrder（它可能正等待范围锁）；P2 追加迁移的唯一索引承担最终约束。
+     * 这里不能反向锁其他 PayOrder（它可能正等待范围锁）；数据库唯一索引承担最终约束。
      */
     public function hasSuccessfulTrade(
         string $pluginCode,
@@ -374,9 +414,10 @@ final class PayOrderRepository extends BaseRepository
      * 生命周期已经持有行锁并决定合法迁移后，按旧状态条件写入允许的执行/确认字段。
      * 本仓储不决定哪些状态可迁移；禁止同时修改业务身份、通道、金额占用及凭证版本。
      *
-     * @param array{status?:int,pay_amount?:int,receipt_flow_id?:string,confirmation_source?:int,
+     * @param array{status?:int,event_key?:string,receipt_digest?:string,confirmation_source?:int,
      *     channel_trade_no?:string|null,paid_at?:string,closed_at?:string,failed_at?:string,timeout_at?:string,
-     *     request_at?:string,ext_json?:string} $changes 金额为分，JSON 为已编码的内部快照。
+     *     request_at?:string,ext_json?:string,requires_receipt?:int,
+     *     received_amount?:int,presentation_json?:string} $changes 金额为分，JSON 为已编码的内部快照。
      */
     public function saveLifecycle(
         string $payNo,
@@ -387,8 +428,11 @@ final class PayOrderRepository extends BaseRepository
         $this->requireTransaction();
         $fields = [
             'status',
-            'pay_amount',
-            'receipt_flow_id',
+            'event_key',
+            'receipt_digest',
+            'requires_receipt',
+            'received_amount',
+            'presentation_json',
             'confirmation_source',
             'channel_trade_no',
             'channel_order_no',

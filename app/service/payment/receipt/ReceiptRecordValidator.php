@@ -88,11 +88,8 @@ final class ReceiptRecordValidator extends Validate
     }
 
     /** 原文只接受文本或有界纯 JSON；此处不截断，仓储在最终确认事务内限制保存长度。 */
-    public function rawText(mixed $raw): string
+    public function rawText(array|string $raw): string
     {
-        if (!is_string($raw) && !is_array($raw)) {
-            throw new UnexpectedValueException('通知原文必须是字符串或数组');
-        }
         self::assertRawValue($raw);
         try {
             $text = is_string($raw)

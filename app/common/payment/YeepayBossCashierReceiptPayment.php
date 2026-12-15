@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use DateTimeImmutable;
+use RuntimeException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
-use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
+use app\common\interface\PaymentOrderInterface;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\sdk\captcha\TtshituClient;
 use app\common\util\Clock;
@@ -18,20 +23,13 @@ use app\exception\PaymentDefinitiveException;
 use app\exception\PaymentUncertainException;
 use app\exception\ReceiptCollectionException;
 use app\exception\UnsupportedPaymentOperationException;
-use app\model\payment\PayOrder;
-use app\repository\payment\config\PaymentChannelRepository;
-use app\repository\payment\trade\BizOrderRepository;
-use app\repository\payment\trade\PayOrderRepository;
+use app\service\system\config\ProxyConfigService;
 use app\service\system\config\SystemConfigService;
-use DateTimeImmutable;
 use mpay\premium\shared\LicenseException;
 use mpay\premium\yeepay\Client;
-use RuntimeException;
 use think\Cache;
 use think\Config;
-use think\facade\Db;
 use think\Request;
-use think\Response;
 
 /** 易宝易缴费动态收款；平台匹配留在插件，付款请求不临时登录。 */
 final class YeepayBossCashierReceiptPayment extends BasePayment implements ReceiptCollectorInterface
@@ -41,7 +39,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
     private const NEEDS_CAPTCHA = true;
 
     protected array $paymentInfo = [
-        'code' => 'yeepay_boss_cashier_receipt', 'name' => '易宝易缴费', 'version' => '1.3.0',
+        'code' => 'yeepay_boss_cashier_receipt', 'name' => '易宝易缴费', 'version' => '1.4.0',
         'pay_types' => ['alipay', 'wxpay', 'unionpay'], 'prelogin' => true,
         'description' => "使用本插件前，请将网站与监听进程切换至 PHP 8.4+，并安装、启用 mpay_premium.so 扩展。\n本插件登录需要图鉴验证码识别，请先在「系统设置 → 验证码识别」中配置图鉴账号和密码。\n使用本插件前，请在网站与监听所用的 PHP 中安装并启用 GMP 扩展。国密 SDK 由 V1 基础版提供，无需执行 Composer。\nUbuntu/Debian：宝塔安装 GMP 失败且提示缺少 GMP 库或头文件时，到宝塔左侧「终端」执行 sudo apt-get install libgmp-dev，再回 PHP 扩展页面安装 GMP，并重启 PHP 与监听进程。",
         'config_schema' => [
@@ -51,6 +49,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             ['type' => 'input', 'field' => 'watcher_password', 'title' => '平台登录密码', 'secret' => true, 'validate' => ['require', 'string', 'max' => 256]],
             ['type' => 'input', 'field' => 'receipt_account_no', 'title' => '收款商户号', 'validate' => ['require', 'string', 'max' => 128]],
             ['type' => 'input', 'field' => 'receipt_shop_no', 'title' => '收款门店编号', 'value' => '', 'validate' => ['string', 'max' => 128]],
+            ...ProxyConfigService::FIELDS,
             ['type' => 'number', 'field' => 'receipt_valid_seconds', 'title' => '收款有效期（秒）', 'value' => 300, 'validate' => ['require', 'between' => [60, 1800]]],
             ['type' => 'number', 'field' => 'receipt_watcher_query_interval_seconds', 'title' => '账号查询间隔（秒）', 'value' => 3, 'validate' => ['require', 'between' => [2, 300]]],
         ],
@@ -64,11 +63,9 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
 
     public function __construct(
         private readonly HttpClient $http,
+        private readonly ProxyConfigService $proxies,
         private readonly TtshituClient $captcha,
         private readonly Cache $cache,
-        private readonly PayOrderRepository $orders,
-        private readonly BizOrderRepository $business,
-        private readonly PaymentChannelRepository $channels,
         private readonly SystemConfigService $settings,
         private readonly Clock $clock,
         private readonly Config $config,
@@ -107,44 +104,65 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
         return $this->client = new Client($this->http, $this->captcha);
     }
 
+    /** 自定义出口只随本次账号调用使用，避免跨账号复用。 */
+    private function accountSdk(array $settings): Client
+    {
+        $http = $this->proxies->client($this->http, $settings);
+        return $http === $this->http ? $this->sdk() : new Client($http, $this->captcha);
+    }
+
     public function isPreloginEnabled(): bool
     {
         return $this->paymentInfo['prelogin'];
     }
 
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
     {
-        $previous = $order['extra']['dynamic_receipt'] ?? null;
-        if (is_array($previous) && ($previous['phase'] ?? '') === 'ready') {
+        return true;
+    }
+
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
+    {
+        $previous = $order->pluginData;
+        if (($previous['phase'] ?? '') === 'ready') {
             return $this->presentation($order, $previous);
         }
-        if (is_array($previous) && ($previous['phase'] ?? '') === 'creating' && empty($previous['platform_id'])) {
+        if ($previous !== [] && !in_array($previous['phase'] ?? '', ['creating', 'rejected'], true)) {
+            throw new PaymentUncertainException('原收款单创建阶段无效，不能重复创建');
+        }
+        if (($previous['phase'] ?? '') === 'creating' && empty($previous['platform_id'])) {
             throw new PaymentUncertainException('原收款单创建结果尚未确定，不能重复创建');
         }
         try {
+            $sdk = $this->accountSdk($this->configuration);
             $session = $this->paymentSession();
-        } catch (PaymentDefinitiveException $error) {
+        } catch (PaymentDefinitiveException | ReceiptCollectionException $error) {
+            $failure = $error instanceof PaymentDefinitiveException
+                ? $error
+                : new PaymentDefinitiveException($error->diagnostic['message']);
             // 已有平台创建事实的原单不能因当前凭证不可用被改判为确定失败。
-            if (is_array($previous) && ($previous['phase'] ?? '') === 'creating') {
-                throw new PaymentUncertainException($error->getMessage());
+            if (($previous['phase'] ?? '') === 'creating') {
+                throw new PaymentUncertainException($failure->getMessage());
             }
-            throw $error;
+            throw $failure;
         }
-        $meta = $this->prepare($order);
-        if ($meta['phase'] === 'ready') {
-            return $this->presentation($order, $meta);
-        }
+        $meta = $this->prepare($order, $access);
         $usedSession = $session;
+        $platformOrder = [
+            'pay_no' => $order->payNo,
+            'amount' => $order->orderAmount,
+            'notify_url' => $order->notifyUrl,
+        ];
         $deadline = $this->clock->now()->modify('+15 seconds');
         try {
-            $created = $this->sdk()->create($this->configuration, $session, $order, $meta, $deadline);
+            $created = $sdk->create($this->configuration, $session, $platformOrder, $meta, $deadline);
         } catch (LicenseException $error) {
             $meta['phase'] = 'rejected';
-            $this->persist($order, $meta);
+            $access->savePluginData($meta);
             throw new PaymentDefinitiveException($error->getMessage(), $error);
         } catch (PaymentDefinitiveException $error) {
             $meta['phase'] = 'rejected';
-            $this->persist($order, $meta);
+            $access->savePluginData($meta);
             throw $error;
         } catch (ReceiptCollectionException $error) {
             if ($error->reasonCode === 'authentication_expired') {
@@ -153,7 +171,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             $message = $error->diagnostic['message'] ?: '平台创建未完成';
             if (in_array($error->reasonCode, ['authentication_expired', 'scope_mismatch'], true)) {
                 $meta['phase'] = 'rejected';
-                $this->persist($order, $meta);
+                $access->savePluginData($meta);
                 throw new PaymentDefinitiveException($message);
             }
             throw new PaymentUncertainException($message);
@@ -161,110 +179,55 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             throw new PaymentUncertainException('平台建单网络中断或超时，结果未知');
         }
         $meta = array_replace($meta, $created, ['phase' => 'ready']);
-        $this->persist($order, $meta);
+        $access->savePluginData($meta);
         return $this->presentation($order, $meta);
     }
 
     /** 创建事实仅写本单扩展；锁顺序沿用 Biz → Pay → Channel，事务中没有 HTTP。 */
-    private function prepare(array $order): array
+    private function prepare(PaymentRequest $order, PaymentOrderInterface $access): array
     {
-        return Db::transaction(function () use ($order): array {
-            $this->business->lock($order['biz_no']);
-            $pay = $this->orders->lock($order['pay_no']);
-            $this->channels->lock($order['channel_id']);
-            $this->assertExecution($pay, $order);
-            $ext = $pay['ext_json'] ?? [];
-            if (isset($ext['dynamic_receipt'])) {
-                $meta = $ext['dynamic_receipt'];
-                if (($meta['phase'] ?? '') === 'rejected') {
-                    throw new PaymentDefinitiveException('原收款单已被平台拒绝');
-                }
-                if (($meta['phase'] ?? '') !== 'ready' && empty($meta['platform_id'])) {
-                    throw new PaymentUncertainException('原收款单创建结果尚未确定');
-                }
-                return $meta;
-            }
-            $now = $this->clock->now()->format('Y-m-d H:i:s');
-            $expires = min($pay['expire_at'], $this->clock->now()->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')->format('Y-m-d H:i:s'));
-            $meta = ['plugin_code' => $this->getCode(), 'phase' => 'creating', 'amount' => $order['amount'],
-                'title' => substr($order['pay_no'], 1), 'effective_at' => $now, 'expire_at' => $expires, 'platform_id' => null];
-            $ext['dynamic_receipt'] = $meta;
-            $this->orders->saveReceiptContext($order['pay_no'], $order['amount'], $ext, $expires, $now);
-            $this->business->shortenExpiry($order['biz_no'], $expires);
-            return $meta;
-        });
-    }
-
-    private function persist(array $order, array $meta): void
-    {
-        Db::transaction(function () use ($order, $meta): void {
-            $this->business->lock($order['biz_no']);
-            $pay = $this->orders->lock($order['pay_no']);
-            $this->channels->lock($order['channel_id']);
-            $this->assertExecution($pay, $order);
-            $ext = $pay['ext_json'] ?? [];
-            $ext['dynamic_receipt'] = $meta;
-            $this->orders->saveReceiptContext(
-                $order['pay_no'],
-                (int) $pay['pay_amount'],
-                $ext,
-                $pay['expire_at'],
-                $this->clock->now()->format('Y-m-d H:i:s')
+        $prepared = $access->prepare(function (iterable $pending, DateTimeImmutable $time) use ($order): array {
+            $now = $time->format('Y-m-d H:i:s');
+            $expires = min(
+                $order->expireAt,
+                $time->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')->format('Y-m-d H:i:s'),
             );
+            $meta = ['plugin_code' => $this->getCode(), 'phase' => 'creating', 'amount' => $order->orderAmount,
+                'title' => substr($order->payNo, 1), 'effective_at' => $now, 'expire_at' => $expires, 'platform_id' => null];
+            return ['pay_amount' => $order->orderAmount, 'expire_at' => $expires, 'plugin_data' => $meta];
         });
-    }
-
-    private function assertExecution(PayOrder $pay, array $order): void
-    {
-        $execution = $pay['ext_json']['payment_context']['execution'] ?? [];
-        $expected = $order['extra']['payment_context']['execution']['token'] ?? null;
-        if ($pay['biz_no'] !== $order['biz_no'] || $pay['channel_id'] !== $order['channel_id'] || $pay['plugin_code'] !== $this->getCode()
-            || (int) $pay['status'] !== TradeConstant::ORDER_STATUS_PAYING || !is_string($expected)
-            || ($execution['phase'] ?? '') !== 'claimed' || ($execution['token'] ?? '') !== $expected
-            || ($execution['lease_until'] ?? '') <= $this->clock->now()->format('Y-m-d H:i:s')) {
-            throw new PaymentUncertainException('原付款执行已失去执行权，保留创建事实待核对');
+        $meta = $prepared['plugin_data'];
+        if (($meta['phase'] ?? '') === 'rejected') {
+            throw new PaymentDefinitiveException('原收款单已被平台拒绝');
         }
+        if (($meta['phase'] ?? '') !== 'creating') {
+            throw new PaymentUncertainException('原收款单进度异常，不能重复创建');
+        }
+        return $meta;
     }
 
-    private function presentation(array $order, array $meta): array
+    private function presentation(PaymentRequest $order, array $meta): PaymentResult
     {
-        if (($meta['plugin_code'] ?? '') !== $this->getCode() || ($meta['amount'] ?? null) !== $order['amount']
+        if (($meta['plugin_code'] ?? '') !== $this->getCode() || ($meta['amount'] ?? null) !== $order->orderAmount
             || !is_string($meta['qrcode'] ?? null) || strlen($meta['qrcode']) > 2331
             || !in_array(parse_url($meta['qrcode'], PHP_URL_SCHEME), ['http', 'https'], true)) {
             throw new PaymentUncertainException('原收款单创建事实或二维码无效');
         }
-        return ['status' => 'pending', 'pay_no' => $order['pay_no'], 'paid_amount' => null,
-            'chan_order_no' => $meta['platform_id'], 'chan_trade_no' => null, 'pay_type' => $order['pay_type_code'],
-            'pay_product' => self::PRODUCT, 'pay_action' => self::ACTION,
-            'presentation' => ['pay_page' => 'page', 'pay_params' => [
-                '_page' => 'dynamicReceipt', 'payment_url' => $meta['qrcode']]]];
-    }
-
-    public function query(array $order): array
-    {
-        return ['status' => 'pending', 'pay_no' => $order['pay_no'], 'paid_amount' => null,
-            'chan_order_no' => $order['chan_order_no'] ?? null, 'chan_trade_no' => $order['chan_trade_no'] ?? null];
-    }
-
-    public function close(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function notifySuccess(): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
-    public function notifyFail(string $message): string|Response
-    {
-        throw new UnsupportedPaymentOperationException();
+        return PaymentResult::pending(
+            $order->payNo,
+            $order->payType,
+            self::PRODUCT,
+            self::ACTION,
+            [
+                'pay_page' => 'page',
+                'pay_params' => ['_page' => 'dynamicReceipt', 'payment_url' => $meta['qrcode']],
+            ],
+            $meta['platform_id'],
+        );
     }
 
     /** 只匹配本批已就绪订单；完整候选仍参与跨通道歧义检查。 */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
         if ($payload instanceof Request) {
             throw new UnsupportedPaymentOperationException();
@@ -281,7 +244,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             $record = $entry['record'];
             $candidates = [];
             foreach ($payload['orders'] as $pay) {
-                $meta = $pay['ext_json']['dynamic_receipt'] ?? [];
+                $meta = $pay['plugin_data'] ?? [];
                 if (($meta['plugin_code'] ?? '') !== $this->getCode() || ($meta['phase'] ?? '') !== 'ready'
                     || $pay['pay_type'] !== $record['pay_type'] || $pay['pay_amount'] !== $record['amount']
                     || $record['paid_at'] === null || $record['paid_at'] < $meta['effective_at'] || $record['paid_at'] >= $pay['expire_at']
@@ -301,13 +264,17 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
                 continue;
             }
             $used[$pay['pay_no']] = true;
-            $results[] = ['status' => 'success', 'pay_no' => $pay['pay_no'], 'paid_amount' => $pay['pay_amount'],
-                'chan_order_no' => $pay['ext_json']['dynamic_receipt']['platform_id'],
-                'chan_trade_no' => $record['trade_no'], 'pay_type' => $record['pay_type'],
-                'received_amount' => $record['amount'],
-                'paid_at' => $record['paid_at'] ?? $context['received_at'],
-                'event_key' => $record['event_key'],
-                'raw' => $record['raw']];
+            $results[] = new PaymentConfirmation(
+                payNo: $pay['pay_no'],
+                orderAmount: $pay['order_amount'],
+                channelOrderNo: $pay['plugin_data']['platform_id'],
+                channelTradeNo: $record['trade_no'],
+                payType: $record['pay_type'],
+                receivedAmount: $record['amount'],
+                paidAt: $record['paid_at'] ?? $context['received_at'],
+                eventKey: $record['event_key'],
+                raw: $record['raw'],
+            );
         }
         return $results;
     }
@@ -334,7 +301,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
     private function run(array $orders, array $channels, DateTimeImmutable $deadline, bool $probe): iterable
     {
         $active = array_fill_keys(array_column(array_filter($orders, static fn (array $pay): bool =>
-            ($pay['ext_json']['dynamic_receipt']['phase'] ?? '') === 'ready'), 'channel_revision_id'), true);
+            ($pay['plugin_data']['phase'] ?? '') === 'ready'), 'channel_revision_id'), true);
         $groups = [];
         foreach ($channels as $id => $channel) {
             $settings = $channel['configuration'];
@@ -342,6 +309,8 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             if (is_array($current) && ($current['watcher_username'] ?? '') === ($settings['watcher_username'] ?? '')
                 && $this->sdk()->scope($current) === $this->sdk()->scope($settings)) {
                 $settings['watcher_password'] = $current['watcher_password'];
+                $settings['proxy_enabled'] = $current['proxy_enabled'] ?? false;
+                $settings['proxy_url'] = $current['proxy_url'] ?? '';
             }
             $account = $this->account($settings);
             $scope = $this->sdk()->scope($settings);
@@ -396,7 +365,8 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             $selected = $force ? $wanted : $list[(int) ($state['cursor'] ?? 0) % count($list)];
             $settings = $selected['configuration'];
             $ids = $selected['ids'];
-            $credential = $this->credential($settings);
+            // 冲突期间不能继续用任一通道的旧登录态，修正配置后立即重新验证。
+            $credential = count($credentials) === 1 ? $this->credential($settings) : '';
             if (($state['credential'] ?? '') !== $credential) {
                 $state['session'] = [];
                 $state['verified_at'] = 0;
@@ -411,7 +381,7 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
                 continue;
             }
             $eligible = array_filter($orders, static fn (array $pay): bool => in_array($pay['channel_revision_id'], $ids, true)
-                && ($pay['ext_json']['dynamic_receipt']['phase'] ?? '') === 'ready');
+                && ($pay['plugin_data']['phase'] ?? '') === 'ready');
             if (!$probe && $eligible === []) {
                 if ($force) {
                     // 无原单的恢复只能由已有 prelogin 入口报告；提前结束 collect，给它保留本轮预算。
@@ -440,29 +410,30 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
             $error = null;
             $data = ['records' => [], 'limit_reached' => false];
             try {
-                if (count($credentials) !== 1) {
-                    throw new ReceiptCollectionException('configuration_conflict', 600, ['stage' => '账号配置', 'message' => '同一平台账号存在不同密码，请核对通道配置']);
+                if ($credential === '') {
+                    throw new ReceiptCollectionException('configuration_conflict', 600, ['stage' => '账号配置', 'message' => '同一平台账号的密码或代理设置不一致，请核对通道配置']);
                 }
                 $until = min(
                     $deadline,
                     $this->clock->now()->modify('+' . (int) $this->config->get('receipt.account_budget_seconds', 15) . ' seconds'),
                 );
                 $captcha = self::NEEDS_CAPTCHA ? $this->settings->values('captcha') : [];
-                if (($state['session']['scope'] ?? '') !== $this->sdk()->scope($settings)) {
+                $sdk = $this->accountSdk($settings);
+                if (($state['session']['scope'] ?? '') !== $sdk->scope($settings)) {
                     $state['verified_at'] = 0;
                 }
-                $this->sdk()->authenticate($settings, $state['session'], $until, $captcha);
+                $sdk->authenticate($settings, $state['session'], $until, $captcha);
                 // 模板复核沿用保活间隔，独立于持续查单的成功时间，不增加付款请求。
                 if ((int) ($state['session']['template_checked_at'] ?? 0)
                     + (int) $this->config->get('receipt.prelogin_interval_seconds', 600) <= time()) {
-                    $this->sdk()->verifyTemplate($state['session'], $until);
+                    $sdk->verifyTemplate($state['session'], $until);
                 }
                 $end = $probe ? $this->clock->now()->format('Y-m-d H:i:s') : min($this->clock->now()->format('Y-m-d H:i:s'), max(array_column($eligible, 'expire_at')));
                 $start = $probe ? $this->clock->now()->modify('-10 minutes')->format('Y-m-d H:i:s') : min(array_column($eligible, 'request_at'));
-                $response = $this->sdk()->query($state['session'], $start, $end, $probe ? 1 : 200, $until);
+                $response = $sdk->query($state['session'], $start, $end, $probe ? 1 : 200, $until);
                 // 预登录只验证真实查询成功，不用无关流水判断登录态。
                 $data = [
-                    'records' => $probe ? [] : $this->sdk()->normalizeTransactions($response['rows'], $state['session']),
+                    'records' => $probe ? [] : $sdk->normalizeTransactions($response['rows'], $state['session']),
                     'limit_reached' => $response['limit_reached'],
                 ];
                 $state['verified_at'] = time();
@@ -502,7 +473,10 @@ final class YeepayBossCashierReceiptPayment extends BasePayment implements Recei
     }
     private function credential(array $settings): string
     {
-        return hash('sha256', $settings['watcher_username'] . "\0" . $settings['watcher_password']);
+        return $this->proxies->sessionDigest(
+            $settings['watcher_username'] . "\0" . $settings['watcher_password'],
+            $settings,
+        );
     }
 
     private function accountState(string $account): array

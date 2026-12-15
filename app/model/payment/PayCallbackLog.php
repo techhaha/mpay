@@ -5,7 +5,7 @@ namespace app\model\payment;
 
 use app\common\base\BaseModel;
 
-/** 统一收款回调记录；各次投递可重复，最终成功证据及消费唯一约束保留在 ReceiptFlow。 */
+/** 统一收款回调记录；各次投递可重复，最终成功证据及消费唯一约束保留在支付单。 */
 final class PayCallbackLog extends BaseModel
 {
     protected function getOptions(): array

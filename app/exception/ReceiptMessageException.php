@@ -7,7 +7,7 @@ use app\common\constant\ApiResponseConstant;
 
 /**
  * 推送来源的可预期拒绝；固定原因码供适配器/审计使用，不携带平台正文或签名输入。
- * 继承业务异常使 Callback 将其记为 channel_rejected；程序故障仍抛原异常，不能伪装成无效消息。
+ * 区分验签前的请求错误和认证后的消息解析失败，后者保留回调诊断。
  */
 final class ReceiptMessageException extends BusinessException
 {
@@ -18,7 +18,10 @@ final class ReceiptMessageException extends BusinessException
     public function __construct(public readonly string $reasonCode)
     {
         [$message, $code] = match ($reasonCode) {
-            'invalid_message' => ['来源消息格式不符合合同', ApiResponseConstant::BAD_REQUEST],
+            'invalid_envelope', 'invalid_message' => [
+                '来源消息格式不符合合同',
+                ApiResponseConstant::BAD_REQUEST,
+            ],
             'authentication_failed' => ['来源消息认证失败', ApiResponseConstant::FORBIDDEN],
             'transport_expired' => ['来源消息超出接收时间窗口', ApiResponseConstant::FORBIDDEN],
             'source_mismatch' => ['来源消息不属于允许的来源', ApiResponseConstant::FORBIDDEN],
@@ -29,5 +32,12 @@ final class ReceiptMessageException extends BusinessException
             default => throw new \InvalidArgumentException('来源消息拒绝原因未定义'),
         };
         parent::__construct($message, $code);
+    }
+
+    public function isUnauthenticated(): bool
+    {
+        return in_array($this->reasonCode, [
+            'invalid_envelope', 'transport_expired', 'authentication_failed',
+        ], true);
     }
 }

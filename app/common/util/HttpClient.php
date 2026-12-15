@@ -6,6 +6,7 @@ namespace app\common\util;
 use app\common\constant\ApiResponseConstant;
 use app\exception\BusinessException;
 use app\exception\HttpRequestException;
+use app\service\system\config\ProxyConfigService;
 use DateTimeImmutable;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
@@ -28,12 +29,36 @@ use think\Config;
  */
 class HttpClient
 {
+    /** 与原生 URL 校验配合，只接受带端口的代理地址，不接受路径、查询串或片段。 */
+    public const PROXY_PATTERN = '/^(?:https?|socks5h?):\/\/(?:[^\/?#@\s]+@)?(?:[a-z0-9.-]+|\[[a-f0-9:]+\]):[1-9][0-9]{0,4}\/?$/iD';
+
+    private ?string $proxy = null;
+
     public function __construct(
         private readonly ClientInterface $client,
         private readonly HttpTargetPolicy $targets,
         private readonly Config $config,
         private readonly Clock $clock,
+        private readonly ProxyConfigService $proxies,
     ) {}
+
+    public static function validProxy(string $proxy): bool
+    {
+        return strlen($proxy) <= 2048 &&
+            filter_var($proxy, FILTER_VALIDATE_URL) !== false &&
+            preg_match(self::PROXY_PATTERN, $proxy) === 1;
+    }
+
+    /** 仅覆盖当前 SDK 的出口，其他模块继续使用各自的配置。 */
+    public function withProxy(string $proxy): self
+    {
+        if (!self::validProxy($proxy)) {
+            throw new InvalidArgumentException('代理地址无效，请检查协议、主机和端口');
+        }
+        $client = clone $this;
+        $client->proxy = $proxy;
+        return $client;
+    }
 
     /**
      * 发送已冻结签名的通知 URL，不重新签名或改写 query。响应不等于商户业务 ACK。
@@ -119,7 +144,7 @@ class HttpClient
     }
 
     /**
-     * 通知绑定已核验地址并核对实际连接 IP；SDK 传 null，使用客户端正常的主机解析与连接。
+     * 通知直连时核对连接 IP，代理模式要求隧道连接已核验的数值地址。
      * 两种入口共用 TLS、截止及响应上限；通知前置 DNS 时间同样计入总预算。
      *
      * @param list<string>|null $addresses 通知的已核验 IP；null 表示 SDK 正常连接，不执行网段筛选。
@@ -144,6 +169,9 @@ class HttpClient
         ) {
             throw new InvalidArgumentException('HTTP 预算或响应上限无效');
         }
+        $proxy = $addresses === null
+            ? ($this->proxy ?? $this->proxies->global())
+            : $this->proxies->global(fresh: true);
         $remaining = (int) floor(
             ((float) $deadline->format('U.u') - (float) $this->clock->now()->format('U.u')) * 1000,
         );
@@ -153,28 +181,30 @@ class HttpClient
         $timeoutMs = min($timeoutMs, $remaining);
         $uri = $request->getUri();
         $host = trim($uri->getHost(), '[]');
-        $expected = $addresses === null ? null : array_map('inet_pton', $addresses);
+        $expected = null;
         // 不复用其他账号的连接、环境代理或 .netrc；连接资源本身由 Guzzle CurlHandler 管理。
         $curl = [
             CURLOPT_FRESH_CONNECT => true,
             CURLOPT_FORBID_REUSE => true,
             CURLOPT_NETRC => CURL_NETRC_IGNORED,
             CURLOPT_PATH_AS_IS => true,
-            CURLOPT_PROXY => '',
-            CURLOPT_NOPROXY => '*',
         ];
-        if ($addresses !== null && filter_var($host, FILTER_VALIDATE_IP) === false) {
+        if ($addresses !== null) {
+            $port = $uri->getPort() ?? ($uri->getScheme() === 'https' ? 443 : 80);
             $pins = array_map(
                 static fn(string $ip): string => str_contains($ip, ':') ? '[' . $ip . ']' : $ip,
                 $addresses,
             );
-            $curl[CURLOPT_RESOLVE] = [
-                $host .
-                ':' .
-                ($uri->getPort() ?? ($uri->getScheme() === 'https' ? 443 : 80)) .
-                ':' .
-                implode(',', $pins),
-            ];
+            if ($proxy !== '') {
+                // primary_ip 此时是代理。隧道仅传已核验 IP，原 URL、Host、SNI 和签名保持不变。
+                $curl[CURLOPT_CONNECT_TO] = ['::' . $pins[0] . ':' . $port];
+                $curl[CURLOPT_HTTPPROXYTUNNEL] = true;
+            } else {
+                $expected = array_map('inet_pton', $addresses);
+                if (filter_var($host, FILTER_VALIDATE_IP) === false) {
+                    $curl[CURLOPT_RESOLVE] = [$host . ':' . $port . ':' . implode(',', $pins)];
+                }
+            }
         }
         $sink = Utils::streamFor(Utils::tryFopen('php://temp', 'w+b'));
         $received = 0;
@@ -205,7 +235,7 @@ class HttpClient
                 'allow_redirects' => false,
                 'http_errors' => false,
                 'cookies' => false,
-                'proxy' => '',
+                'proxy' => $proxy,
                 'verify' => true,
                 'expect' => false,
                 'decode_content' => 'identity',
@@ -243,6 +273,10 @@ class HttpClient
                     }
                     $response = $stats->getResponse();
                     $errno = $stats->getHandlerErrorData();
+                    // 代理认证页不交给平台解析，也不作为商户响应留存。
+                    if ($response?->getStatusCode() === 407) {
+                        throw new HttpRequestException('transport_error', self::elapsed($started), 407);
+                    }
                     // 此公开回调在 CurlHandler 的失败重绕/重发之前运行。明确抛出能阻止不明副作用被自动重放。
                     if ($failure !== null || $errno !== 0 || $response === null) {
                         $reason =
@@ -250,6 +284,7 @@ class HttpClient
                             match ($errno) {
                                 CURLE_OPERATION_TIMEDOUT => 'timeout',
                                 CURLE_COULDNT_CONNECT,
+                                CURLE_COULDNT_RESOLVE_PROXY,
                                 CURLE_COULDNT_RESOLVE_HOST
                                     => 'connect_error',
                                 CURLE_SSL_CACERT,
@@ -278,13 +313,14 @@ class HttpClient
                 },
             ]);
         } catch (HttpRequestException | GuzzleException $exception) {
-            $prefix = $sink->getSize() > 0 ? substr((string) $sink, 0, 4096) : null;
+            $status = $exception instanceof HttpRequestException ? $exception->httpStatus : null;
+            $prefix = $status !== 407 && $sink->getSize() > 0 ? substr((string) $sink, 0, 4096) : null;
             $sink->close();
             // 统一收尾并保留已分类错误；库异常可能带秘密，不保存其原文或 previous。
             throw new HttpRequestException(
                 $exception instanceof HttpRequestException ? $exception->reasonCode : ($failure ?? 'transport_error'),
                 $exception instanceof HttpRequestException ? $exception->durationMs : self::elapsed($started),
-                $exception instanceof HttpRequestException ? $exception->httpStatus : null,
+                $status,
                 $prefix,
             );
         } catch (Throwable $exception) {

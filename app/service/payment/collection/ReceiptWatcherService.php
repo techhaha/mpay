@@ -3,9 +3,9 @@ declare(strict_types=1);
 
 namespace app\service\payment\collection;
 
-use app\common\constant\ReceiptRuntimeConstant;
 use app\common\interface\ReceiptCollectorInterface;
 use app\common\util\Clock;
+use app\common\util\Money;
 use app\common\util\SafeLogger;
 use app\exception\ReceiptCollectionException;
 use app\model\payment\PaymentChannelRevision;
@@ -14,6 +14,9 @@ use app\repository\payment\config\PaymentPluginConfRepository;
 use app\repository\payment\trade\PayOrderRepository;
 use app\service\payment\plugin\PaymentPluginFactoryService;
 use app\service\payment\receipt\PayOrderCallbackService;
+use app\service\system\config\ProxyConfigService;
+use app\service\system\runtime\RuntimeStatusService;
+use InvalidArgumentException;
 use PDOException;
 use RuntimeException;
 use think\Cache;
@@ -29,13 +32,6 @@ use UnexpectedValueException;
  */
 final class ReceiptWatcherService
 {
-    private const SUMMARY_WRITE_INTERVAL_NANOSECONDS = 10_000_000_000;
-
-    /** @var array<string,array{state:array<string,mixed>,due_at:int}> due_at 为单调时钟纳秒；仅缓冲展示摘要。 */
-    private array $pendingActivity = [];
-    /** @var array<string,int> 最近 10 秒内成功写入的单调时间，过期项随循环清理，不长期积累通道。 */
-    private array $activityWrittenAt = [];
-
     /** @var array<string,int> 未能形成正常账号批次的插件退避；不接管插件已有的账号重试状态。 */
     private array $retryAt = [];
 
@@ -49,6 +45,8 @@ final class ReceiptWatcherService
         private readonly Cache $cache,
         private readonly Config $config,
         private readonly SafeLogger $logger,
+        private readonly RuntimeStatusService $runtime,
+        private readonly ProxyConfigService $proxies,
     ) {}
 
     /**
@@ -61,6 +59,7 @@ final class ReceiptWatcherService
         if ($limit < 1 || $limit > 1000) {
             throw new UnexpectedValueException('监听批次上限无效');
         }
+        $this->proxies->beginRound();
         $counts = ['queried' => 0, 'verified' => 0, 'matched' => 0, 'failed' => 0];
         $upper = $this->orders->collectionUpperId();
         $since = $this->clock
@@ -127,8 +126,18 @@ final class ReceiptWatcherService
                         ) {
                             throw new UnexpectedValueException('采集批次结构无效');
                         }
+                        // 同一查询范围可覆盖多个版本。不能剔除坏单后让剩余候选“唯一命中”。
+                        $error = $batch['error'];
+                        if ($error === null && in_array(true, array_column($covered, 'orders_blocked'), true)) {
+                            $error = [
+                                'reason' => 'protocol_error',
+                                'source' => 'system',
+                                'stage' => '订单金额核对',
+                                'message' => '查询范围内存在金额异常的订单，本批未参与匹配，请核对技术日志。',
+                            ];
+                        }
                         $matched = 0;
-                        if ($batch['error'] === null) {
+                        if ($error === null) {
                             $selected = array_filter(
                                 $orders,
                                 static fn(array $pay): bool => isset(
@@ -153,7 +162,7 @@ final class ReceiptWatcherService
                         $this->activity(
                             $code,
                             $covered,
-                            $batch['error'],
+                            $error,
                             false,
                             $matched,
                             $batch['limit_reached'],
@@ -249,15 +258,18 @@ final class ReceiptWatcherService
                 if (++$scanned > $maximum) {
                     throw new ReceiptCollectionException('capacity_exceeded');
                 }
-                // 原单扩展原样交插件解释；采集器不推断任何插件的准备字段或匹配方式。
+                // 保留所有原单的版本归属，跨页收齐后再按版本隔离，避免漏掉同一账号的候选。
                 $orders[$pay['pay_no']] = [
                     'id' => $pay['id'],
                     'pay_no' => $pay['pay_no'],
                     'channel_id' => $pay['channel_id'],
                     'channel_revision_id' => $pay['channel_revision_id'],
-                    'pay_type' => $pay['ext_json']['payment_context']['pay_type'],
+                    'pay_type' => $pay['pay_type'],
+                    'channel_order_no' => $pay['channel_order_no'],
+                    'expected_trade_no' => $pay['expected_trade_no'],
                     'pay_amount' => (int) $pay['pay_amount'],
-                    'ext_json' => $pay['ext_json'] ?? [],
+                    'order_amount' => (int) $pay['order_amount'],
+                    'plugin_data' => $pay['plugin_json'] ?? [],
                     'request_at' => $pay['request_at'],
                     'expire_at' => $pay['expire_at'],
                     'created_at' => $pay['created_at'],
@@ -271,11 +283,22 @@ final class ReceiptWatcherService
             $ids[] = $channel['current_revision_id'];
         }
         $versions = $this->channels->revisionsForIds($ids);
+        $blocked = [];
         foreach ($orders as $pay) {
-            $revision = $versions[$pay['channel_revision_id']] ?? null;
+            $id = $pay['channel_revision_id'];
+            $revision = $versions[$id] ?? null;
             if ($revision === null || $revision['channel_id'] !== $pay['channel_id']) {
                 throw new RuntimeException('订单通道快照缺失或归属不一致');
             }
+            try {
+                Money::assertPaymentAmounts($pay['order_amount'], $pay['pay_amount']);
+            } catch (InvalidArgumentException) {
+                // 每个异常版本只记一笔定位信息，不记录金额、配置或流水原文。
+                $blocked[$id] ??= $pay['pay_no'];
+            }
+        }
+        if ($blocked !== []) {
+            $orders = array_filter($orders, static fn(array $pay): bool => !isset($blocked[$pay['channel_revision_id']]));
         }
         foreach ($enabled as $channel) {
             $revision = $versions[$channel['current_revision_id']] ?? null;
@@ -295,10 +318,21 @@ final class ReceiptWatcherService
                 throw new RuntimeException('插件通道快照归属错误');
             }
             $configuration = $current[$revision['api_config_id']] ?? null;
+            if (isset($blocked[$id])) {
+                $this->logger->record('receipt.invalid_order', [
+                    'plugin_code' => $code,
+                    'channel_id' => $revision['channel_id'],
+                    'pay_no' => $blocked[$id],
+                    'reason_code' => 'invalid_order_amount',
+                ], 'warning');
+            }
             $channels[$id] = [
+                'orders_blocked' => isset($blocked[$id]),
                 'channel_id' => $revision['channel_id'],
                 'api_config_id' => $revision['api_config_id'],
                 'config_version' => $revision['config_version'],
+                'config_created_at' =>
+                    $configuration === null ? null : $configuration['created_at'],
                 'plugin_code' => $code,
                 'receipt_scope_key' => $snapshot['channel']['receipt_scope_key'],
                 'configuration' => $snapshot['configuration'],
@@ -381,22 +415,7 @@ final class ReceiptWatcherService
      */
     public function flushActivity(bool $force = false): void
     {
-        $now = hrtime(true);
-        foreach ($this->activityWrittenAt as $key => $writtenAt) {
-            if ($now - $writtenAt >= self::SUMMARY_WRITE_INTERVAL_NANOSECONDS) {
-                unset($this->activityWrittenAt[$key]);
-            }
-        }
-        if ($this->pendingActivity === []) {
-            return;
-        }
-        $store = $this->cache->store('receipt');
-        foreach ($this->pendingActivity as $key => $pending) {
-            if (($force || $pending['due_at'] <= $now) && $store->set($key, $pending['state'], 0)) {
-                $this->activityWrittenAt[$key] = $now;
-                unset($this->pendingActivity[$key]);
-            }
-        }
+        $this->runtime->flushCollections($force);
     }
 
     /** 普通展示摘要按 10 秒合并；首次、版本/状态变化、失败和确认到账立即写，日志保留原策略。 */
@@ -409,64 +428,19 @@ final class ReceiptWatcherService
         bool $limited,
         int $started,
     ): void {
-        $store = $this->cache->store('receipt');
-        $now = $this->clock->now();
+        $now = $this->clock->now()->format('Y-m-d H:i:s');
         foreach ($channels as $channel) {
-            $key = 'collection.summary.' . $channel['api_config_id'];
-            $previous = $this->pendingActivity[$key]['state'] ?? $store->get($key, []);
-            $previous = is_array($previous) ? $previous : [];
-            $state = $previous;
-            $versionChanged = ($state['config_version'] ?? null) !== $channel['config_version'];
-            if ($versionChanged) {
-                $state = [];
-            }
-            $state['config_version'] = $channel['config_version'];
-            $state['status'] =
-                $error === null
-                    ? ReceiptRuntimeConstant::HEALTHY
-                    : ReceiptRuntimeConstant::failure($error['reason']);
-            $state['reason_code'] = $error['reason'] ?? ($limited ? 'limit_reached' : null);
-            $state['last_duration_ms'] = (int) ((hrtime(true) - $started) / 1000000);
-            $state['updated_at'] = $now->format('Y-m-d H:i:s');
-            if ($error !== null) {
-                // 仅保存最近一次失败；恢复后保留供排查，不重写成成功或清掉历史错误。
-                $state['last_error'] = array_diff_key($error, ['retry_after' => true]) + [
-                    'occurred_at' => $state['updated_at'],
-                ];
-                $state['recovered_at'] = null;
-            } elseif (isset($state['last_error']) && empty($state['recovered_at'])) {
-                $state['recovered_at'] = $state['updated_at'];
-            }
-            $state['consecutive_failures'] =
-                $error === null ? 0 : (int) ($state['consecutive_failures'] ?? 0) + 1;
-            if ($error === null) {
-                $state['last_verified_at'] = $state['updated_at'];
-                if (!$probe) {
-                    $state['last_success_at'] = $state['updated_at'];
-                    $state['matched_count'] = $matched;
-                }
-            }
-            $important =
-                $error !== null ||
-                $matched > 0 ||
-                $versionChanged ||
-                ($previous['status'] ?? null) !== $state['status'] ||
-                ($previous['reason_code'] ?? null) !== $state['reason_code'] ||
-                (!$probe && !isset($previous['last_success_at'])) ||
-                ($probe && !isset($previous['last_verified_at']));
-            $tick = hrtime(true);
-            $writtenAt = $this->activityWrittenAt[$key] ?? null;
-            $dueAt = ($writtenAt ?? 0) + self::SUMMARY_WRITE_INTERVAL_NANOSECONDS;
-            if ($important || $writtenAt === null || $dueAt <= $tick) {
-                if ($store->set($key, $state, 0)) {
-                    $this->activityWrittenAt[$key] = $tick;
-                    unset($this->pendingActivity[$key]);
-                } else {
-                    // 未写成功不消耗节流时间，下一次循环继续尝试保存展示状态。
-                    $this->pendingActivity[$key] = ['state' => $state, 'due_at' => $tick];
-                }
-            } else {
-                $this->pendingActivity[$key] = ['state' => $state, 'due_at' => $dueAt];
+            $duration = (int) ((hrtime(true) - $started) / 1000000);
+            // 配置缺失不影响原单采集，仅不为已不存在的配置建立展示快照。
+            if ($channel['config_created_at'] !== null) {
+                $this->runtime->recordCollection($channel, [
+                    'error' => $error,
+                    'probe' => $probe,
+                    'matched' => $matched,
+                    'limited' => $limited,
+                    'duration_ms' => $duration,
+                    'occurred_at' => $now,
+                ]);
             }
             $this->logger->record(
                 $probe ? 'receipt.prelogin' : 'receipt.collection',
@@ -475,7 +449,7 @@ final class ReceiptWatcherService
                     'api_config_id' => $channel['api_config_id'],
                     'config_version' => $channel['config_version'],
                     'channel_id' => $channel['channel_id'],
-                    'duration_ms' => $state['last_duration_ms'],
+                    'duration_ms' => $duration,
                     'reason_code' => $error['reason'] ?? ($limited ? 'limit_reached' : 'completed'),
                     'error_source' => $error['source'] ?? null,
                     'error_stage' => $error['stage'] ?? null,

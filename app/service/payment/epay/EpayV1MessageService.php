@@ -48,7 +48,7 @@ final class EpayV1MessageService
         ) {
             throw new LogicException('未确认业务成功，不能生成易支付成功消息');
         }
-        $type = $pay['ext_json']['payment_context']['pay_type'] ?? null;
+        $type = $pay['ext_json']['pay_type'] ?? null;
         $param = $biz['ext_json']['param'] ?? '';
         if (!PaymentTypeCode::valid($type) || !is_string($param)) {
             throw new RuntimeException('原始协议上下文缺失');
@@ -120,14 +120,14 @@ final class EpayV1MessageService
                 ($pay['biz_no'] !== $biz['biz_no'] ||
                     $biz['active_pay_no'] !== $pay['pay_no'] ||
                     (int) $pay['status'] !== (int) $biz['status'] ||
-                    $pay->originalAmount() !== (int) $biz['order_amount'])) ||
+                    (int) $pay['pay_amount'] < (int) $biz['order_amount'])) ||
             ($pay === null &&
                 ($biz['active_pay_no'] !== null ||
                     (int) $biz['status'] === TradeConstant::ORDER_STATUS_SUCCESS))
         ) {
             throw new RuntimeException('查询的业务单与支付单不一致');
         }
-        $type = $pay === null ? '' : $pay['ext_json']['payment_context']['pay_type'] ?? null;
+        $type = $pay === null ? '' : $pay['ext_json']['pay_type'] ?? null;
         $param = $biz['ext_json']['param'] ?? '';
         if (!is_string($param) || ($pay !== null && !PaymentTypeCode::valid($type))) {
             throw new RuntimeException('查询的原始协议上下文无效');

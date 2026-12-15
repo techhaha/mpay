@@ -6,16 +6,18 @@ namespace app\model\payment;
 use app\common\base\BaseModel;
 
 /**
- * 业务单的一次具体支付执行；pay_amount 在等待收款时可为识别金额，确认时恢复原金额。
- * personal_receipt 保存 original_amount、receipt_amount 和 notified_amount，不再维护独立识别/实收列。
+ * 业务单的一次具体支付执行；pay_amount 是用户应付金额，确认后不再改变。
+ * 提示额、实收、插件私有数据与公开付款材料分列，核心上下文不传给插件。
  * 数据库固定 attempt_no=1 并约束 biz_no/attempt_no 唯一；该模型不自行确认支付成功。
  *
  * @property string $pay_no 易支付 trade_no 的内部来源。
  * @property string $biz_no
  * @property-read int $attempt_no 数据库生成的固定值 1。
- * @property int $pay_amount 当前支付金额，分；收款准备后含识别偏移，成功后为原金额。
+ * @property int $pay_amount 本次应付金额，分，含插件分配的偏移。
  * @property string $channel_revision_id
- * @property string|null $receipt_flow_id
+ * @property int|null $received_amount 经核实的实收金额，分。
+ * @property string|null $event_key 已绑定的唯一事件。
+ * @property string|null $receipt_digest 稳定收款事实摘要。
  */
 final class PayOrder extends BaseModel
 {
@@ -37,7 +39,8 @@ final class PayOrder extends BaseModel
                 'plugin_code' => 'string',
                 'pay_amount' => 'int',
                 'receipt_scope_key' => 'string',
-                'receipt_flow_id' => 'string',
+                'event_key' => 'string',
+                'receipt_digest' => 'string',
                 'confirmation_source' => 'int',
                 'status' => 'int',
                 'channel_order_no' => 'string',
@@ -48,6 +51,10 @@ final class PayOrder extends BaseModel
                 'closed_at' => 'string',
                 'failed_at' => 'string',
                 'timeout_at' => 'string',
+                'received_amount' => 'int',
+                'requires_receipt' => 'int',
+                'plugin_json' => 'json',
+                'presentation_json' => 'json',
                 'ext_json' => 'json',
                 'created_at' => 'string',
                 'updated_at' => 'string',
@@ -66,24 +73,9 @@ final class PayOrder extends BaseModel
         return $this->belongsTo(PaymentChannelRevision::class, 'channel_revision_id', 'id');
     }
 
-    /** 原金额用于业务核对；尚未准备识别值时，pay_amount 本身就是原金额。 */
-    public function originalAmount(): int
-    {
-        return (int) ($this['ext_json']['personal_receipt']['original_amount'] ??
-            $this['pay_amount']);
-    }
-
-    /** 收银台和回调使用插件冻结的识别值；成功恢复 pay_amount 后仍可查看原提示金额。 */
-    public function receiptAmount(): int
-    {
-        return (int) ($this['ext_json']['personal_receipt']['receipt_amount'] ??
-            $this['pay_amount']);
-    }
-
-    /** 实际到账证据来自通知或人工确认，不以二维码或识别值补造。 */
+    /** 未确认时不能用原价或提示额推断实收。 */
     public function receivedAmount(): ?int
     {
-        $amount = $this['ext_json']['personal_receipt']['notified_amount'] ?? null;
-        return $amount === null ? null : (int) $amount;
+        return $this['received_amount'] === null ? null : (int) $this['received_amount'];
     }
 }

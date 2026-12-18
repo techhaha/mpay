@@ -12,13 +12,25 @@ class ProxyConfigService
 {
     /** 主动采集插件在自己的配置声明中引入这两个字段。 */
     public const FIELDS = [
-        ['type' => 'switch', 'field' => 'proxy_enabled', 'title' => '自定义代理', 'value' => false,
-            'help' => '开启后仅本插件的平台请求使用此代理，关闭时跟随全局。', 'validate' => ['boolean']],
-        ['type' => 'input', 'field' => 'proxy_url', 'title' => '代理地址', 'value' => '', 'secret' => true,
+        [
+            'type' => 'switch',
+            'field' => 'proxy_enabled',
+            'title' => '自定义代理',
+            'value' => false,
+            'validate' => ['boolean'],
+            'help' => '开启后仅本插件的平台请求使用此代理，关闭时跟随全局。',
+        ],
+        [
+            'type' => 'input',
+            'field' => 'proxy_url',
+            'title' => '代理地址',
+            'value' => '',
+            'secret' => true,
             'visible_when' => ['field' => 'proxy_enabled', 'value' => true],
             'placeholder' => 'http://用户名:密码@主机:端口',
+            'validate' => ['require', 'url', 'max' => 2048, 'regex' => HttpClient::PROXY_PATTERN],
             'help' => '支持 HTTP、HTTPS、SOCKS5、SOCKS5H。无需认证时可省略用户名和密码。',
-            'validate' => ['require', 'url', 'max' => 2048, 'regex' => HttpClient::PROXY_PATTERN]],
+        ],
     ];
 
     private ?string $snapshot = null;

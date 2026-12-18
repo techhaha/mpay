@@ -6,7 +6,6 @@ namespace app\service\payment\config;
 use app\common\base\BaseService;
 use app\common\constant\ApiResponseConstant as Code;
 use app\exception\BusinessException;
-use app\model\payment\PaymentPlugin;
 use app\repository\payment\config\PaymentCatalogRepository;
 use app\repository\payment\config\PaymentPluginRepository;
 use app\repository\payment\config\PaymentPollGroupRepository;
@@ -108,7 +107,7 @@ final class PaymentCatalogService extends BaseService
                     'updated_at' => $row['updated_at'] ?? null,
                     'installed' => $present,
                     'synchronized' =>
-                        $row !== null && (!$present || $this->definitionMatches($row, $definition)),
+                        $row !== null && (!$present || PaymentPluginRepository::matches($row, $definition->toArray())),
                     'enabled' => $row !== null && (int) $row['enabled'] === 1,
                     'revision' => $row === null ? 0 : (int) $row['revision'],
                 ] + ($withCounts ? ['channel_count' => $counts[$code] ?? 0] : []);
@@ -126,15 +125,7 @@ final class PaymentCatalogService extends BaseService
         $this->transaction(function () use ($definitions, $actor): void {
             $this->audit->authorize($actor);
             foreach ($definitions as $definition) {
-                $this->records->synchronize([
-                    'code' => $definition->code,
-                    'name' => $definition->name,
-                    'version' => $definition->version,
-                    'pay_types' => $definition->payTypes,
-                    'class_name' => $definition->className,
-                    'config_schema' => $definition->configSchema,
-                    'description' => $definition->description,
-                ]);
+                $this->records->synchronize($definition->toArray());
             }
             $this->records->removeUnusedMissing(
                 array_map(
@@ -166,7 +157,7 @@ final class PaymentCatalogService extends BaseService
         if (
             $row === null ||
             !$this->plugins->hasClass($row['class_name']) ||
-            !$this->definitionMatches($row, $this->plugins->definition($code))
+            !PaymentPluginRepository::matches($row, $this->plugins->definition($code)->toArray())
         ) {
             throw new BusinessException(
                 '插件定义未同步或文件缺失，请先到插件管理刷新',
@@ -174,17 +165,6 @@ final class PaymentCatalogService extends BaseService
             );
         }
         return $this->formDefinition($row->toArray());
-    }
-
-    /** 列表与单项共用同步标准；停用仅阻止新单，不妨碍管理员读取原配置进行修正。 */
-    private function definitionMatches(PaymentPlugin $row, PluginDefinition $definition): bool
-    {
-        return $row['version'] === $definition->version &&
-            PluginDefinition::sameSchema($definition->configSchema, $row['config_schema']) &&
-            $row['description'] === $definition->description &&
-            $row['class_name'] === $definition->className &&
-            $row['name'] === $definition->name &&
-            $row['pay_types'] === $definition->payTypes;
     }
 
     /** @return array{code:string,name:string,version:string,schema:array,description:string,pay_types:array,enabled:bool} */

@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace app\repository\payment\config;
 
 use app\common\base\BaseRepository;
-use app\service\payment\plugin\PluginDefinition;
+use app\common\validation\PluginConfigSchema;
 use app\model\payment\PaymentChannel;
 use app\model\payment\PaymentPlugin;
 use app\model\payment\PaymentPluginConf;
@@ -54,6 +54,17 @@ final class PaymentPluginRepository extends BaseRepository
         return $counts;
     }
 
+    /** 列表、单项读取与刷新共用同一套目录同步判断。 */
+    public static function matches(PaymentPlugin $row, array $definition): bool
+    {
+        foreach ($definition as $key => $expected) {
+            if (is_array($expected) ? !PluginConfigSchema::equals($expected, $row[$key]) : $row[$key] !== $expected) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** 元信息完整同步；仅写定义，不改人工启停。无变化刷新不递增版本。 */
     public function synchronize(array $definition): void
     {
@@ -61,20 +72,8 @@ final class PaymentPluginRepository extends BaseRepository
         $fields = ['name', 'version', 'pay_types', 'class_name', 'config_schema', 'description'];
         $row = $this->find($definition['code'], true);
         $values = array_intersect_key($definition, array_flip($fields));
-        if ($row !== null) {
-            $changed = false;
-            foreach ($values as $field => $value) {
-                $same = is_array($value)
-                    ? PluginDefinition::sameSchema($value, $row[$field])
-                    : $row[$field] === $value;
-                if (!$same) {
-                    $changed = true;
-                    break;
-                }
-            }
-            if (!$changed) {
-                return;
-            }
+        if ($row !== null && self::matches($row, $definition)) {
+            return;
         }
         foreach (['pay_types', 'config_schema'] as $field) {
             $values[$field] = json_encode(

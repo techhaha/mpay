@@ -7,6 +7,7 @@ use app\common\base\BaseRepository;
 use app\common\constant\NotifyConstant;
 use app\common\constant\TradeConstant;
 use app\model\payment\BizOrder;
+use app\model\payment\PayOrder;
 use InvalidArgumentException;
 use RuntimeException;
 use think\db\exception\PDOException;
@@ -310,21 +311,21 @@ final class BizOrderRepository extends BaseRepository
     }
 
     /**
-     * 在同一创建事务中关联首次支付尝试；调用方须先锁业务单并完成支付单插入。
-     * 重复调用属于状态冲突，不能拿另一个支付号覆盖原关联。
+     * 调用方传入本次建单事务中已锁定的业务单，支付单须已插入。
+     * 关联只更新业务单，成功后可直接返回按业务号和支付号核对过的支付单。
      *
      * @throws RuntimeException 支付单不属于该业务单，或业务单已经关联过支付尝试。
      */
-    public function attachAttempt(string $bizNo, string $payNo): void
+    public function attachAttempt(BizOrder $biz, string $payNo): PayOrder
     {
         $this->requireTransaction();
-        $biz = $this->model->where('biz_no', $bizNo)->find();
-        if ($biz === null || $biz->payOrder()->where('pay_no', $payNo)->find() === null) {
+        $pay = $biz->payOrder()->where('pay_no', $payNo)->find();
+        if (!$pay instanceof PayOrder) {
             throw new RuntimeException('支付单与业务单不一致');
         }
         // 条件更新与影响行数复核共同拒绝重复关联，不只依靠上面的关联存在性查询。
         $affected = $this->model
-            ->where('biz_no', $bizNo)
+            ->where('biz_no', $biz['biz_no'])
             ->where('attempt_count', 0)
             ->update([
                 'active_pay_no' => $payNo,
@@ -334,6 +335,7 @@ final class BizOrderRepository extends BaseRepository
         if ($affected !== 1) {
             throw new RuntimeException('业务单已存在支付尝试或支付身份不一致');
         }
+        return $pay;
     }
 
     /**

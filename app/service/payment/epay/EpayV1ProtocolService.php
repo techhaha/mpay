@@ -104,9 +104,6 @@ final class EpayV1ProtocolService extends BaseService
         $app = $identity['app'];
         $action = $raw['act'] ?? 'query';
         $this->limiter->check($action === 'refund' ? 'epay_refund' : 'epay_query', $app['id']);
-        if ($action === 'settle') {
-            return ['code' => 1, 'msg' => '本系统自收，无平台结算记录', 'data' => []];
-        }
         if ($action === 'refund') {
             $selector = $this->validator->queryIdentity($raw);
             $input = $this->validator->refund($raw);
@@ -140,61 +137,75 @@ final class EpayV1ProtocolService extends BaseService
                 'refund_status' => $status,
             ];
         }
-        if (!in_array($action, ['order', 'orders', 'query'], true)) {
-            throw new BusinessException('不支持的易支付操作', ApiResponseConstant::BAD_REQUEST);
+
+        // 查询所需的数据在同一事务内读取，结算占位响应无需查询数据库。
+        return match ($action) {
+            'order' => $this->transaction(fn(): array => $this->order($app, $raw)),
+            'orders' => $this->transaction(fn(): array => $this->orders($app, $raw)),
+            'query' => $this->transaction(fn(): array => $this->query($app)),
+            'settle' => ['code' => 1, 'msg' => '本系统自收，无平台结算记录', 'data' => []],
+            default => throw new BusinessException('不支持的易支付操作', ApiResponseConstant::BAD_REQUEST),
+        };
+    }
+
+    /** 支付号优先，查询结果必须属于已认证应用。 */
+    private function order(PaymentApp $app, array $raw): array
+    {
+        $selector = $this->validator->queryIdentity($raw);
+        $pay = null;
+        if ($selector['trade_no'] !== null) {
+            $pay = $this->payOrders->find($selector['trade_no']);
+            $biz = $pay === null ? null : $this->bizOrders->find($pay['biz_no']);
+        } else {
+            $biz = $this->bizOrders->findByAppOrder($app['id'], $selector['out_trade_no']);
         }
-        return $this->transaction(function () use ($raw, $app, $action): array {
-            if ($action === 'order') {
-                $selector = $this->validator->queryIdentity($raw);
-                if ($selector['trade_no'] !== null) {
-                    $pay = $this->payOrders->find($selector['trade_no']);
-                    $biz = $pay === null ? null : $this->bizOrders->find($pay['biz_no']);
-                } else {
-                    $biz = $this->bizOrders->findByAppOrder($app['id'], $selector['out_trade_no']);
-                }
-                if ($biz === null || $biz['app_id'] !== $app['id']) {
-                    throw new BusinessException('订单不存在', ApiResponseConstant::NOT_FOUND);
-                }
-                // 按支付号已读取原单；只在商户订单号入口补读，消息映射仍核验双单关联。
-                if ($selector['trade_no'] === null) {
-                    $pay = $this->payFor($biz);
-                }
-                return ['code' => 1, 'msg' => '查询成功'] +
-                    $this->messages->order($biz, $pay, $biz['pid']);
-            }
-            if ($action === 'orders') {
-                $page = $this->validator->pagination($raw);
-                $orders = $this->bizOrders->pageForApp($app['id'], $page['page'], $page['limit']);
-                $payments = $this->payOrders->forBizOrders(
-                    array_map(static fn(BizOrder $biz): string => $biz['biz_no'], $orders),
-                );
-                $items = [];
-                foreach ($orders as $biz) {
-                    $pay = $payments[$biz['biz_no']] ?? null;
-                    $items[] = $this->messages->order($biz, $pay, $biz['pid']);
-                }
-                return ['code' => 1, 'msg' => '查询成功', 'data' => $items];
-            }
-            $today = $this->clock->now()->setTime(0, 0);
-            return [
-                'code' => 1,
-                'msg' => '本系统不托管资金，余额固定为 0.00',
-                'pid' => $app['pid'],
-                'active' => (int) $app['status'],
-                'money' => '0.00',
-                'orders' => $this->bizOrders->countForApp($app['id']),
-                'order_today' => $this->bizOrders->countForApp(
-                    $app['id'],
-                    $today->format('Y-m-d H:i:s'),
-                    $today->modify('+1 day')->format('Y-m-d H:i:s'),
-                ),
-                'order_lastday' => $this->bizOrders->countForApp(
-                    $app['id'],
-                    $today->modify('-1 day')->format('Y-m-d H:i:s'),
-                    $today->format('Y-m-d H:i:s'),
-                ),
-            ];
-        });
+        if ($biz === null || $biz['app_id'] !== $app['id']) {
+            throw new BusinessException('订单不存在', ApiResponseConstant::NOT_FOUND);
+        }
+        // 按支付号已读取原单，仅商户订单号入口需要补读关联支付单。
+        $pay ??= $this->payFor($biz);
+        return ['code' => 1, 'msg' => '查询成功'] +
+            $this->messages->order($biz, $pay, $biz['pid']);
+    }
+
+    /** 以业务单分页，批量读取该页的支付单，未选支付方式时允许没有支付单。 */
+    private function orders(PaymentApp $app, array $raw): array
+    {
+        $page = $this->validator->pagination($raw);
+        $orders = $this->bizOrders->pageForApp($app['id'], $page['page'], $page['limit']);
+        $payments = $this->payOrders->forBizOrders(
+            array_map(static fn(BizOrder $biz): string => $biz['biz_no'], $orders),
+        );
+        $items = [];
+        foreach ($orders as $biz) {
+            $pay = $payments[$biz['biz_no']] ?? null;
+            $items[] = $this->messages->order($biz, $pay, $biz['pid']);
+        }
+        return ['code' => 1, 'msg' => '查询成功', 'data' => $items];
+    }
+
+    /** 统计应用创建的业务订单，今天和昨天均按左闭右开的自然日查询。 */
+    private function query(PaymentApp $app): array
+    {
+        $today = $this->clock->now()->setTime(0, 0);
+        return [
+            'code' => 1,
+            'msg' => '本系统不托管资金，余额固定为 0.00',
+            'pid' => $app['pid'],
+            'active' => (int) $app['status'],
+            'money' => '0.00',
+            'orders' => $this->bizOrders->countForApp($app['id']),
+            'order_today' => $this->bizOrders->countForApp(
+                $app['id'],
+                $today->format('Y-m-d H:i:s'),
+                $today->modify('+1 day')->format('Y-m-d H:i:s'),
+            ),
+            'order_lastday' => $this->bizOrders->countForApp(
+                $app['id'],
+                $today->modify('-1 day')->format('Y-m-d H:i:s'),
+                $today->format('Y-m-d H:i:s'),
+            ),
+        ];
     }
 
     /**

@@ -5,7 +5,7 @@ declare(strict_types=1);
 return [
     'name' => '码支付 V1',
     // 主程序发行时随源码更新，开发分支未定版时使用 V1-dev。
-    'version' => 'V1-dev',
+    'version' => 'V1.4.0',
     'tagline' => '让个人收款更加轻松便捷',
     'description' => '将收款码、到账识别、业务订单与付款通知连接起来，为你的业务网站提供统一的收款入口。',
     'links' => [

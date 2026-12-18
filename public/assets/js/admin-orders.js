@@ -411,6 +411,10 @@ MpayAdmin.ready(async function () {
                                       '支付产品（pay_product）': order.pay_product,
                                       '支付动作（pay_action）': order.pay_action,
                                   }) +
+                                  (Object.keys(order.payment_details).length
+                                      ? '<h4>下单信息</h4>' + UI.facts(order.payment_details) +
+                                        UI.facts({ '到账流水': order.receipt_bound ? '已核实并绑定' : '尚未绑定' })
+                                      : '') +
                                   '<a class="admin-link" href="/admin/callbacks?channel_id=' +
                                   encodeURIComponent(order.channel_id) +
                                   '">查询该通道回调</a></details>'

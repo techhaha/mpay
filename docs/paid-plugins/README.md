@@ -74,7 +74,9 @@ git -C runtime/worktrees/notify-private-20261028 merge refs/heads/v1
 
 容器停止后使用 `docker start mpay_typephp` 恢复；不使用时可 `docker stop mpay_typephp`，容器与绑定的源码/产物仍保留。使用 `docker exec -it mpay_typephp sh` 进入工具环境。首次准备或升级镜像才需要网络，正常编译容器关闭网络；不要把私有 SDK 上传公共镜像仓库。官方机制可查 [TypePHP 项目](https://github.com/swoole/typephp)、[PHPX 项目](https://github.com/swoole/phpx)及所用[镜像 Dockerfile](https://github.com/Tinywan/tinywan-typephp-webman/blob/main/docker/Dockerfile.linux-dynamic)。
 
-原生 Client 通过构造参数接收现有 HttpClient；需要验证码的平台另接收 TtshituClient，收钱吧小店另接收 Cache，仅保存平台小店签名资料。PSR-7、Money、国密及现有异常在运行时由基础版 Composer 自动加载，不复制进编译目录。命名空间导入不是源码打包指令。SDK 的协议请求、签名、响应和流水规范化在扩展内；账号缓存、候选投影、最终订单匹配及生命周期仍在 PHP 插件/公共系统。没有新增公共接口、数据库字段或服务；源码通过根 Composer 标准 PSR-4 加载，客户扩展包不包含源码。
+原生 Client 通过构造参数接收现有 HttpClient。需要验证码的平台另接收 TtshituClient。收钱吧小店另接收 Cache，按账号和小店缓存签名、商户及门店资料。PSR-7、Money、国密及现有异常在运行时由基础版 Composer 自动加载，不复制进编译目录。SDK 的协议请求、签名、响应和流水规范化在扩展内。账号缓存、候选投影、最终订单匹配及生命周期仍在 PHP 插件和公共系统。源码通过根 Composer 标准 PSR-4 加载，客户扩展包不包含源码。
+
+收钱吧小店入口 1.1.1 要求 MPAY Premium **1.3.1 或后续兼容版本 / SDK API 3**。小店签名缓存一小时。交付时核对网站与监听进程的扩展版本，刷新插件列表。按[小店接入说明](../wiki/V1-34-动态码收款插件.md#收钱吧小店)配置唯一的“备注”多行文本字段。SDK 固定提交单项备注表单，预登录不检查表单。接入验收需核对成功流水的 `reflect` 与本站支付单号一致。
 
 对外各 Client 提供 `API_VERSION=3`、`scope`、`authenticate`、`create`、`query`、`normalizeTransactions`；天阙另有 `detail`、`normalizeDetail`，平台签名仍按实际源码，不能把不同平台形参强行统一。`create` 分别接收原 pay 订单 $order 和当前建码进度 $meta，不再相互包装；星驿付保留现有 checkpoint 回调。所有平台 HTTP 操作仍调用同一公共 HttpClient，单次 10 秒及原账号 15 秒/插件 30 秒预算不变。易宝 CookieJar 的 `toArray` 用 `call_user_func` 调用，以避开 TypePHP 同名转换语法，并保留 Guzzle 真实 Cookie 语义。
 

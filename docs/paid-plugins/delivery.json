@@ -172,7 +172,7 @@
       ],
       "private_sdk_source": "premium_sdk/src/shouqianbamall/Client.php",
       "sdk_class": "mpay\\premium\\shouqianbamall\\Client",
-      "min_native_version": "1.3.0"
+      "min_native_version": "1.3.1"
     }
   ],
   "presentation": {
@@ -199,7 +199,7 @@
   "native_sdk": {
     "module": "typephp_mpay_premium",
     "file": "mpay_premium.so",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "api_version": 3,
     "php_min": "8.4",
     "validated_target": "php84_linux_x86_64_nts",

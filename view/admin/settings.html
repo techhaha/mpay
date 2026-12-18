@@ -102,6 +102,15 @@
         </section>
     </div>
 </div>
-<details class="layui-card admin-details"><summary class="layui-card-header">站点信息</summary><div class="layui-card-body"><span id="settings-origin"></span><p class="admin-hint">支持多个访问域名，无需保存固定站点网址。</p></div></details>
+<details class="layui-card admin-details">
+    <summary class="layui-card-header">站点信息</summary>
+    <div class="layui-card-body">
+        <dl class="admin-facts">
+            <dt>当前系统版本</dt><dd><strong>{$system_version}</strong></dd>
+            <dt>当前访问地址</dt><dd id="settings-origin"></dd>
+        </dl>
+        <p class="admin-hint">支持多个访问域名，无需保存固定站点网址。</p>
+    </div>
+</details>
 {/block}
 {block name="scripts"}<script src="/assets/js/admin-settings.js?v=20261214global"></script>{/block}

@@ -15,6 +15,8 @@ use app\repository\system\AdminUserRepository;
 use app\repository\system\InitializationRepository;
 use app\service\file\FileAssetService;
 use app\service\payment\config\PaymentAppCredentialService;
+use LogicException;
+use RuntimeException;
 use think\App;
 use think\Filesystem;
 
@@ -164,10 +166,10 @@ final class InitializationService extends BaseService
     }
 
     /**
-     * 初装图片与字典引用在初始化事务内登记；运行时不读取品牌种子或按支付编码补图。
+     * @internal 初装或升级事务内登记图片。升级仅处理本次新增的支付方式。
      * 文件无法随事务回滚，摘要路径允许中断后重用原文件，不删除提交结果未知的资产。
      */
-    private function seedPaymentTypeImages(): void
+    public function seedPaymentTypeImages(?string $onlyCode = null): void
     {
         $this->requireTransaction();
         $root = rtrim(str_replace('\\', '/', $this->app->getRootPath()), '/');
@@ -177,7 +179,7 @@ final class InitializationService extends BaseService
             rtrim(str_replace('\\', '/', (string) $filesystem->getDiskConfig('public', 'root')), '/') !==
                 $root . '/public/storage'
         ) {
-            throw new \RuntimeException('支付方式图片仅支持本项目 public/storage 本地磁盘');
+            throw new RuntimeException('支付方式图片仅支持本项目 public/storage 本地磁盘');
         }
         $types = $this->app->make(PaymentCatalogRepository::class);
         $files = $this->app->make(FileRecordRepository::class);
@@ -185,8 +187,11 @@ final class InitializationService extends BaseService
         $assets = [];
         $seeds = require $root . '/database/seeds/payment_types.php';
         foreach ($seeds as $seed) {
+            if ($onlyCode !== null && $seed['code'] !== $onlyCode) {
+                continue;
+            }
             $type = $types->lockType($seed['code']) ??
-                throw new \RuntimeException('安装支付方式字典缺失：' . $seed['code']);
+                throw new RuntimeException('安装支付方式字典缺失：' . $seed['code']);
             $values = [];
             foreach (['icon', 'logo'] as $kind) {
                 $field = $kind . '_asset_id';
@@ -211,14 +216,14 @@ final class InitializationService extends BaseService
                     $info[1] > FileAssetService::MAX_EDGE ||
                     $info[0] * $info[1] > FileAssetService::MAX_PIXELS
                 ) {
-                    throw new \RuntimeException('安装支付方式图片不可用：' . $name);
+                    throw new RuntimeException('安装支付方式图片不可用：' . $name);
                 }
                 $digest = hash('sha256', $content);
                 if (!isset($assets[$digest])) {
                     $path = 'payment-types/' . $digest . '.png';
                     if ($disk->fileExists($path)) {
                         if (hash_file('sha256', $root . '/public/storage/' . $path) !== $digest) {
-                            throw new \RuntimeException('安装支付方式图片摘要不符：' . $name);
+                            throw new RuntimeException('安装支付方式图片摘要不符：' . $name);
                         }
                     } else {
                         $disk->write($path, $content, ['visibility' => 'public']);
@@ -255,7 +260,7 @@ final class InitializationService extends BaseService
         // 直接取当前 ORM 连接，避免容器缓存的 PDO 指向旧连接；命名锁、检查与业务事务必须属于同一连接。
         $pdo = $this->app->db->connect()->connect();
         if ($pdo->inTransaction()) {
-            throw new \LogicException('初始化不能嵌套在已有事务中');
+            throw new LogicException('初始化不能嵌套在已有事务中');
         }
         $lock = MigrationService::databaseLockName(
             (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
@@ -275,7 +280,7 @@ final class InitializationService extends BaseService
             $owner = $pdo->prepare('SELECT IS_USED_LOCK(?) = CONNECTION_ID()');
             $owner->execute([$lock]);
             if ((int) $owner->fetchColumn() !== 1) {
-                throw new \RuntimeException('初始化检查后迁移锁归属丢失');
+                throw new RuntimeException('初始化检查后迁移锁归属丢失');
             }
             return $operation($migrations, $inspection);
         } finally {

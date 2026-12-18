@@ -16,7 +16,35 @@
                 (presentation?.pay_page === 'page' ? presentation.pay_params?._page : '');
             const mount = pages.get(key);
             if (!mount) throw new Error('当前版本不支持该付款页面，请联系商户。');
-            return mount(host, order, presentation.pay_params, context);
+            if (!Number.isInteger(order.expires_at) || !Number.isInteger(order.server_time)) {
+                throw new Error('付款期限无效，请重新读取订单。');
+            }
+            const started = performance.now();
+            const remaining = () => Math.max(
+                0,
+                order.expires_at - order.server_time - Math.floor((performance.now() - started) / 1000),
+            );
+            const page = mount(host, order, presentation.pay_params, { error: context.error, remaining });
+            let expired = false;
+            return {
+                hideAmount: page.hideAmount === true,
+                tick() {
+                    if (expired) return;
+                    const seconds = remaining();
+                    if (seconds === 0) {
+                        expired = true;
+                        host.hidden = true;
+                        context.expired();
+                        return;
+                    }
+                    const text = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' +
+                        String(seconds % 60).padStart(2, '0');
+                    page.tick?.(seconds, text);
+                },
+                destroy() {
+                    page.destroy();
+                },
+            };
         },
     };
 })(window);

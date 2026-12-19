@@ -33,64 +33,53 @@ final class BankOfChinaReceiptPayment extends BasePayment implements PaymentInte
         'name' => '中国银行银行卡收款',
         'version' => '1.0.0',
         'pay_types' => ['bank'],
-        'description' =>
-            '通过 wxtool 转发中国银行微银行的完整入账消息确认收款。请按应付金额精确转账；不支持备注识别。请为同一张卡使用一个收款通道，多应用可共用该通道。',
+        'description' => '通过 wxtool 转发中国银行微银行的完整入账消息确认收款。请按应付金额精确转账；不支持备注识别。请为同一张卡使用一个收款通道，多应用可共用该通道。',
         'config_schema' => [
             [
                 'type' => 'input',
                 'field' => 'account_name',
                 'title' => '收款户名',
-                'validate' => [
-                    0 => 'require',
-                    1 => 'string',
-                    'regex' => '/^(?![ ]*$)[^\x00-\x1f\x7f]{1,100}$/uD',
-                ],
+                'validate' => ['require', 'string', 'regex' => '/^(?![ ]*$)[^\x00-\x1f\x7f]{1,100}$/uD'],
                 'help' => '收银台向付款人展示的收款户名，请与银行卡实际开户信息一致。',
             ],
             [
                 'type' => 'input',
                 'field' => 'card_number',
                 'title' => '收款银行卡号',
-                'validate' => [
-                    0 => 'require',
-                    1 => 'string',
-                    'regex' => '/^[0-9](?:[ -]?[0-9]){11,18}$/D',
-                ],
+                'validate' => ['require', 'string', 'regex' => '/^[0-9](?:[ -]?[0-9]){11,18}$/D'],
                 'help' => '12～19 位卡号，可使用空格或短横线分组；收银台会向付款人展示完整卡号。',
             ],
             [
                 'type' => 'number',
                 'field' => 'receipt_valid_seconds',
                 'title' => '付款有效期（秒）',
-                'validate' => [0 => 'require', 'between' => [60, 1800]],
                 'value' => 300,
+                'validate' => ['require', 'between' => [60, 1800]],
                 'help' => '本单提示转账的有效时间，重复打开不会延长。',
             ],
             [
                 'type' => 'number',
                 'field' => 'amount_offset_max',
                 'title' => '金额偏移上限（分）',
-                'validate' => [0 => 'require', 'between' => [0, 99]],
                 'value' => 99,
-                'help' =>
-                    '用于区分本通道内的待付订单；0 表示不增加金额，请严格按页面应付金额转账。',
+                'validate' => ['require', 'between' => [0, 99]],
+                'help' => '用于区分本通道内的待付订单；0 表示不增加金额，请严格按页面应付金额转账。',
             ],
             [
                 'type' => 'input',
                 'field' => 'sms_forwarder_secret',
                 'title' => '通知密钥',
-                'validate' => [0 => 'require', 1 => 'string', 'length' => [6, 32]],
                 'secret' => true,
+                'validate' => ['require', 'string', 'length' => [6, 32]],
                 'help' => '6～32 个字符，与监听工具中当前通知通道填写的值一致。',
             ],
             [
                 'type' => 'number',
                 'field' => 'sms_forwarder_time_tolerance',
                 'title' => '通知时间容差（秒）',
-                'validate' => [0 => 'require', 'between' => [5, 30]],
                 'value' => 30,
-                'help' =>
-                    '通知请求时间与服务器接收时间的允许偏差；不改变银行交易时间或付款有效期。',
+                'validate' => ['require', 'between' => [5, 30]],
+                'help' => '通知请求时间与服务器接收时间的允许偏差；不改变银行交易时间或付款有效期。',
             ],
         ],
     ];

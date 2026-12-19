@@ -13,7 +13,7 @@ use app\common\dto\payment\PaymentRequest;
 use app\common\util\Clock;
 use app\common\util\Money;
 use app\common\util\SafeLogger;
-use app\common\validation\PluginConfigValidator;
+use app\common\validation\PluginConfigSchema;
 use app\exception\PaymentDefinitiveException;
 use app\exception\PaymentUncertainException;
 use app\model\payment\PayOrder;
@@ -98,7 +98,7 @@ final class PayOrderChannelDispatchService
         foreach ($definition->configSchema as $field) {
             if (
                 $field['type'] === 'upload' &&
-                PluginConfigValidator::isVisible($field, $snapshot['configuration'])
+                PluginConfigSchema::isVisible($field, $snapshot['configuration'])
             ) {
                 $asset = $snapshot['configuration'][$field['field']] ?? '';
                 if (!is_string($asset)) {

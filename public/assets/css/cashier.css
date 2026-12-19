@@ -74,6 +74,38 @@
     font-size: 0.65em;
     font-weight: 600;
 }
+.cashier-usdt {
+    text-align: center;
+    overflow-wrap: anywhere;
+}
+.cashier-usdt .cashier-amount strong {
+    display: inline-block;
+    vertical-align: middle;
+    margin: 0 12px 6px;
+}
+.cashier-usdt .cashier-hint {
+    margin: 8px 0 0;
+}
+.cashier-usdt-network {
+    margin-bottom: 12px;
+    color: var(--mpay-primary-dark);
+    font-weight: 600;
+}
+.cashier-usdt .cashier-qr {
+    max-width: 224px;
+    padding: 0;
+}
+.cashier-usdt-address {
+    margin: 16px 0 22px;
+    color: var(--mpay-muted);
+}
+.cashier-usdt-address code {
+    display: block;
+    margin: 8px auto 12px;
+    color: var(--mpay-text);
+    font-size: 15px;
+    user-select: all;
+}
 .cashier-methods {
     display: flex;
     gap: 12px;

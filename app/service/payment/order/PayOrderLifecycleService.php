@@ -158,26 +158,7 @@ final class PayOrderLifecycleService extends BaseService
                 'received_amount' => $evidence->receivedAmount,
             ];
             $this->payOrders->saveLifecycle($payNo, $before, $changes, $time);
-            $this->bizOrders->saveLifecycle(
-                $biz['biz_no'],
-                (int) $biz['status'],
-                [
-                    'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                    'paid_at' => $proof['paid_at'],
-                ],
-                $time,
-            );
-            $confirmedBiz =
-                $this->bizOrders->find($biz['biz_no']) ??
-                throw new RuntimeException('确认业务单不可读取');
-            $confirmedPay =
-                $this->payOrders->find($payNo) ?? throw new RuntimeException('确认支付单不可读取');
-            $this->notifications->createPaySuccess(
-                $confirmedBiz,
-                $confirmedPay,
-                $time,
-                $notifyMerchant,
-            );
+            $confirmedPay = $this->completeBusiness($biz, $proof['paid_at'], $time, $notifyMerchant);
             $this->operations->record(
                 $payNo,
                 $actor->adminId,
@@ -702,18 +683,10 @@ final class PayOrderLifecycleService extends BaseService
                 ];
             }
             $this->payOrders->saveLifecycle($payNo, $before, $changes, $time);
-            $saved = $this->payOrders->find($payNo) ?? throw new RuntimeException('支付单不可读取');
-            if (!$confirmed) {
-                $this->bizOrders->saveLifecycle(
-                    $biz['biz_no'],
-                    (int) $biz['status'],
-                    ['status' => TradeConstant::ORDER_STATUS_SUCCESS, 'paid_at' => $event->paidAt],
-                    $time,
-                );
-                $confirmedBiz = $this->bizOrders->find($biz['biz_no']) ??
-                    throw new RuntimeException('成功业务单不可读取');
-                $this->notifications->createPaySuccess($confirmedBiz, $saved, $time);
-            }
+            // 人工确认后的补证只更新支付单，沿用原业务状态和通知安排。
+            $saved = $confirmed
+                ? $this->payOrders->find($payNo) ?? throw new RuntimeException('支付单不可读取')
+                : $this->completeBusiness($biz, $event->paidAt, $time);
             return $this->recordReceipt($saved, $reason, $notification, $before);
         };
         return $this->confirmTransaction($target, $result->eventKey, $result->channelTradeNo, $operation);
@@ -845,22 +818,7 @@ final class PayOrderLifecycleService extends BaseService
                     ],
                     $time,
                 );
-                $this->bizOrders->saveLifecycle(
-                    $biz['biz_no'],
-                    (int) $biz['status'],
-                    [
-                        'status' => TradeConstant::ORDER_STATUS_SUCCESS,
-                        'paid_at' => $paidAt,
-                    ],
-                    $time,
-                );
-                $confirmedBiz =
-                    $this->bizOrders->find($biz['biz_no']) ??
-                    throw new RuntimeException('成功业务单不可读取');
-                $confirmedPay =
-                    $this->payOrders->find($pay['pay_no']) ??
-                    throw new RuntimeException('成功支付单不可读取');
-                $this->notifications->createPaySuccess($confirmedBiz, $confirmedPay, $time);
+                $this->completeBusiness($biz, $paidAt, $time);
                 $reason = Result::RECEIPT_CONFIRMED;
             }
             $this->logs->record(
@@ -887,6 +845,30 @@ final class PayOrderLifecycleService extends BaseService
             ];
         };
         return $this->confirmTransaction($target, null, $result->channelTradeNo, $operation);
+    }
+
+    /**
+     * 仅在首次确认已写入支付单后调用，沿用确认事务与已核对的双单锁。
+     * 回读成功记录并创建原通知责任，人工确认可暂缓发送。重报和补证不进入此处。
+     */
+    private function completeBusiness(
+        BizOrder $biz,
+        string $paidAt,
+        string $time,
+        bool $notifyMerchant = true,
+    ): PayOrder {
+        $this->bizOrders->saveLifecycle(
+            $biz['biz_no'],
+            (int) $biz['status'],
+            ['status' => TradeConstant::ORDER_STATUS_SUCCESS, 'paid_at' => $paidAt],
+            $time,
+        );
+        $confirmedBiz = $this->bizOrders->find($biz['biz_no']) ??
+            throw new RuntimeException('确认业务单不可读取');
+        $confirmedPay = $this->payOrders->find($biz['active_pay_no']) ??
+            throw new RuntimeException('确认支付单不可读取');
+        $this->notifications->createPaySuccess($confirmedBiz, $confirmedPay, $time, $notifyMerchant);
+        return $confirmedPay;
     }
 
     /**

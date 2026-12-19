@@ -108,6 +108,20 @@
       "transformation": "本项目绘制灰蓝收款符号，透明 PNG 192×192，全部支付方式统一兜底",
       "sha256": "fe16936475eec8c957655f7023637f427b5f9bc262cd3bf3354e2d629fbecddd",
       "source_sha256": "f0e85b9862625b8720b00e8f1e85cdff6ab52b6fd26ebcb1cd326efd9d8e798d"
+    },
+    {
+      "file": "usdt-icon.png",
+      "source_project": "MPAY V1",
+      "original": "本项目绘制",
+      "transformation": "透明 PNG，绿色 USDT 币种图形。小图标宽 192px，完整字标高 96px。",
+      "sha256": "179cb9657a7791cc44c3c41aebee8be4c9ff0f5af9ee0deb8a97822855ff8ce7"
+    },
+    {
+      "file": "usdt-logo.png",
+      "source_project": "MPAY V1",
+      "original": "本项目绘制",
+      "transformation": "透明 PNG，绿色 USDT 币种图形。小图标宽 192px，完整字标高 96px。",
+      "sha256": "295a6468ca8abf0bd06f69958a90b6e532d69489bb88593f23579713aab41d90"
     }
   ]
 }

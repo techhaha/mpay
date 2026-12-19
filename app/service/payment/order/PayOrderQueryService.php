@@ -24,6 +24,7 @@ use app\repository\payment\trade\RefundOrderRepository;
 use app\repository\system\AdminOperationLogRepository;
 use app\repository\system\AdminUserRepository;
 use app\service\payment\notify\NotifyQueryService;
+use app\service\payment\plugin\PaymentPluginPayResultValidator;
 use app\service\payment\receipt\PaymentCallbackQueryService;
 use DateTimeImmutable;
 use InvalidArgumentException;
@@ -87,8 +88,9 @@ final class PayOrderQueryService extends BaseService
                 $pay === null
                     ? null
                     : $this->tasks->findByEvent(NotifyConstant::EVENT_PAY_SUCCESS, $pay['pay_no']);
-            // 只取原单保存的产品/动作标识，不读取活动插件推测，也不公开其他展示参数。
-            $presentation = $pay === null ? [] : $pay['presentation_json'] ?? [];
+            // 只读原单公开快照；不装载当前插件或将私有数据送到页面。
+            $presentation = $pay['presentation_json'] ?? [];
+            $details = PaymentPluginPayResultValidator::details($presentation['pay_params']['_details'] ?? []);
             $refunds = $pay === null ? [] : $this->refunds->forPayment($pay['pay_no']);
             $totals = [
                 'count' => count($refunds),
@@ -117,6 +119,8 @@ final class PayOrderQueryService extends BaseService
                 ) + [
                     'pay_product' => $presentation['pay_product'] ?? null,
                     'pay_action' => $presentation['pay_action'] ?? null,
+                    'payment_details' => $details,
+                    'receipt_bound' => isset($pay['event_key']),
                 ],
                 'notification' => $this->notificationQuery->summary($task),
                 'refunds' => array_map(
@@ -463,12 +467,9 @@ final class PayOrderQueryService extends BaseService
         $pays = $this->payOrders->forBizOrders(
             array_map(static fn(BizOrder $biz): string => $biz['biz_no'], $businesses),
         );
-        $tasks = $this->tasks->forPayOrders(
-            array_map(static fn(PayOrder $pay): string => $pay['pay_no'], array_values($pays)),
-        );
-        $refunds = $this->refunds->summaries(
-            array_map(static fn(PayOrder $pay): string => $pay['pay_no'], array_values($pays)),
-        );
+        $payNos = array_map(static fn(PayOrder $pay): string => $pay['pay_no'], array_values($pays));
+        $tasks = $this->tasks->forPayOrders($payNos);
+        $refunds = $this->refunds->summaries($payNos);
         // 按支付单保存的方式 ID 批量映射，包含停用方式；不从通道当前配置推测，不逐行查询。
         $typeCodes = $pays === [] ? [] : $this->catalog->typeCodes();
         return array_map(

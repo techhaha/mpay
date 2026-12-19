@@ -42,36 +42,34 @@ final class EpayV1Payment extends BasePayment implements PaymentInterface
                 'type' => 'input',
                 'field' => 'gateway',
                 'title' => '第三方网关地址',
-                'validate' => [0 => 'require', 1 => 'url', 'max' => 2048],
                 'placeholder' => 'https://pay.example.com/',
-                'help' =>
-                    '填写站点根地址或安装子目录，不填写 submit.php、mapi.php、api.php 或查询参数。',
+                'validate' => ['require', 'url', 'max' => 2048],
+                'help' => '填写站点根地址或安装子目录，不填写 submit.php、mapi.php、api.php 或查询参数。',
             ],
             [
                 'type' => 'input',
                 'field' => 'pid',
                 'title' => '第三方商户 PID',
-                'validate' => [0 => 'require', 'regex' => '/^[1-9][0-9]{0,19}$/D'],
+                'validate' => ['require', 'regex' => '/^[1-9][0-9]{0,19}$/D'],
             ],
             [
                 'type' => 'input',
                 'field' => 'key',
                 'title' => '第三方商户 KEY',
-                'validate' => [0 => 'require', 1 => 'string', 'max' => 256],
                 'secret' => true,
+                'validate' => ['require', 'string', 'max' => 256],
             ],
             [
                 'type' => 'select',
                 'field' => 'pay_method',
                 'title' => '下单方式',
+                'value' => 'submit',
                 'options' => [
                     ['value' => 'submit', 'label' => '页面支付（submit.php）'],
                     ['value' => 'mapi', 'label' => 'API 下单（mapi.php）'],
                 ],
-                'validate' => [0 => 'require', 'in' => ['submit', 'mapi']],
-                'value' => 'submit',
-                'help' =>
-                    '默认进入第三方收银台付款；选择 mapi 时，由本站请求第三方接口取得付款信息。',
+                'validate' => ['require', 'in' => ['submit', 'mapi']],
+                'help' => '默认进入第三方收银台付款；选择 mapi 时，由本站请求第三方接口取得付款信息。',
             ],
         ],
     ];

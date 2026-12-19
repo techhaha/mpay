@@ -11,7 +11,7 @@ use think\Validate;
 final class PluginConfigValidator
 {
     /**
-     * 声明合法性由 PluginDefinition 在发现代码时检查；此处处理保存/读取的参数值。
+     * 声明合法性由 PluginConfigSchema 在发现代码时检查；此处处理保存/读取的参数值。
      * 每次创建独立 Validate，避免常驻进程累积规则、错误或场景，不修改框架内部属性。
      *
      * @param list<array<string,mixed>> $schema 已通过插件定义检查的字段列表。
@@ -43,7 +43,7 @@ final class PluginConfigValidator
         foreach ($fields as $name => $field) {
             $titles[$name] = $field['title'];
             $declared = $field['validate'];
-            if (!self::isVisible($field, $values)) {
+            if (!PluginConfigSchema::isVisible($field, $values)) {
                 // 隐藏只取消必填；保留原值与其余原生规则，不裁剪配置。
                 $declared = array_filter(
                     $declared,
@@ -61,7 +61,7 @@ final class PluginConfigValidator
                         if (!array_key_exists($name, $data)) {
                             return true;
                         }
-                        if (!self::typedValue($field['type'], $value)) {
+                        if (!PluginConfigSchema::typedValue($field['type'], $value)) {
                             return $field['title'] .
                                 match ($field['type']) {
                                     'number' => '必须是整数',
@@ -105,39 +105,5 @@ final class PluginConfigValidator
             );
         }
         return $values;
-    }
-
-    /** 已核验 schema 的字段条件；保存校验和上传材料解析共用，不删除隐藏字段的值。 */
-    public static function isVisible(array $field, array $values): bool
-    {
-        $condition = $field['visible_when'] ?? null;
-        return $condition === null ||
-            in_array(
-                $values[$condition['field']] ?? null,
-                array_key_exists('value', $condition) ? [$condition['value']] : $condition['in'],
-                true,
-            );
-    }
-
-    /** schema 默认值与提交值共用的 JSON 类型约定；缺失由必填规则处理，不把 null 转成空字符串。 */
-    public static function typedValue(string $type, mixed $value): bool
-    {
-        return match ($type) {
-            'number' => is_int($value),
-            'switch' => is_bool($value),
-            'list' => is_array($value) &&
-                array_is_list($value) &&
-                count($value) <= 100 &&
-                count(
-                    array_filter(
-                        $value,
-                        static fn($item): bool => !is_string($item) ||
-                            $item === '' ||
-                            strlen($item) > 128 ||
-                            !mb_check_encoding($item, 'UTF-8'),
-                    ),
-                ) === 0,
-            default => is_string($value) && mb_check_encoding($value, 'UTF-8'),
-        };
     }
 }

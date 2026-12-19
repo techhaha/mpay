@@ -107,6 +107,7 @@ layui.use('layer', function () {
         disposePage();
         find('selection').hidden = true;
         find('prepare').hidden = true;
+        find('amount-block').hidden = current?.amount == null;
         find('amount-label').textContent = '已支付金额';
         find('refresh').textContent = '检查商户确认';
         showConfirmation();
@@ -176,6 +177,7 @@ layui.use('layer', function () {
                     error,
                     expired: () => request('status'),
                 });
+                find('amount-block').hidden = data.amount == null || page.hideAmount;
                 find('payment').hidden = false;
                 page.tick?.();
             } catch (failure) {

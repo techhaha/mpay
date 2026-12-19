@@ -39,17 +39,54 @@ final class XingyifuYhkReceiptPayment extends BasePayment implements ReceiptColl
     private const NEEDS_CAPTCHA = true;
 
     protected array $paymentInfo = [
-        'code' => 'xingyifu_yhk_receipt', 'name' => '星驿付驿汇客', 'version' => '1.4.0',
-        'pay_types' => ['alipay', 'wxpay', 'unionpay'], 'prelogin' => true,
-        'description' => "使用本插件前，请将网站与监听进程切换至 PHP 8.4+，并安装、启用 mpay_premium.so 扩展。\n本插件登录需要图鉴验证码识别，请先在「系统设置 → 验证码识别」中配置图鉴账号和密码。\n使用本插件前，请在网站与监听所用的 PHP 中安装并启用 GMP 扩展。国密 SDK 由 V1 基础版提供，无需执行 Composer。\nUbuntu/Debian：宝塔安装 GMP 失败且提示缺少 GMP 库或头文件时，到宝塔左侧「终端」执行 sudo apt-get install libgmp-dev，再回 PHP 扩展页面安装 GMP，并重启 PHP 与监听进程。",
+        'code' => 'xingyifu_yhk_receipt',
+        'name' => '星驿付驿汇客',
+        'version' => '1.4.0',
+        'pay_types' => ['alipay', 'wxpay', 'unionpay'],
+        'prelogin' => true,
+        'description' =>
+            "使用本插件前，请将网站与监听进程切换至 PHP 8.4+，并安装、启用 mpay_premium.so 扩展。\n" .
+            "本插件登录需要图鉴验证码识别，请先在「系统设置 → 验证码识别」中配置图鉴账号和密码。\n" .
+            "使用本插件前，请在网站与监听所用的 PHP 中安装并启用 GMP 扩展。国密 SDK 由 V1 基础版提供，无需执行 Composer。\n" .
+            "Ubuntu/Debian：宝塔安装 GMP 失败且提示缺少 GMP 库或头文件时，到宝塔左侧「终端」执行 sudo apt-get install libgmp-dev，再回 PHP 扩展页面安装 GMP，并重启 PHP 与监听进程。",
         'config_schema' => [
-            ['type' => 'input', 'field' => 'license_code', 'title' => '授权码', 'value' => '', 'secret' => true,
-                'help' => '付费插件，需要填写插件授权码', 'validate' => ['string', 'max' => 8192]],
-            ['type' => 'input', 'field' => 'watcher_username', 'title' => '平台登录账号', 'validate' => ['require', 'string', 'max' => 128]],
-            ['type' => 'input', 'field' => 'watcher_password', 'title' => '平台登录密码', 'secret' => true, 'validate' => ['require', 'string', 'max' => 256]],
+            [
+                'type' => 'input',
+                'field' => 'license_code',
+                'title' => '授权码',
+                'value' => '',
+                'secret' => true,
+                'validate' => ['string', 'max' => 8192],
+                'help' => '付费插件，需要填写插件授权码',
+            ],
+            [
+                'type' => 'input',
+                'field' => 'watcher_username',
+                'title' => '平台登录账号',
+                'validate' => ['require', 'string', 'max' => 128],
+            ],
+            [
+                'type' => 'input',
+                'field' => 'watcher_password',
+                'title' => '平台登录密码',
+                'secret' => true,
+                'validate' => ['require', 'string', 'max' => 256],
+            ],
             ...ProxyConfigService::FIELDS,
-            ['type' => 'number', 'field' => 'receipt_valid_seconds', 'title' => '收款有效期（秒）', 'value' => 300, 'validate' => ['require', 'between' => [60, 1800]]],
-            ['type' => 'number', 'field' => 'receipt_watcher_query_interval_seconds', 'title' => '账号查询间隔（秒）', 'value' => 3, 'validate' => ['require', 'between' => [2, 300]]],
+            [
+                'type' => 'number',
+                'field' => 'receipt_valid_seconds',
+                'title' => '收款有效期（秒）',
+                'value' => 300,
+                'validate' => ['require', 'between' => [60, 1800]],
+            ],
+            [
+                'type' => 'number',
+                'field' => 'receipt_watcher_query_interval_seconds',
+                'title' => '账号查询间隔（秒）',
+                'value' => 3,
+                'validate' => ['require', 'between' => [2, 300]],
+            ],
         ],
     ];
 

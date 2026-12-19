@@ -39,17 +39,8 @@
         countdown.className = 'cashier-hint cashier-jump-countdown';
         panel.append(guide, detail, link, copy, field, countdown);
         host.append(panel);
-        const started = performance.now();
-        let expired = false,
-            disposed = false;
-        const remaining = () =>
-            Math.max(
-                0,
-                order.expires_at -
-                    order.server_time -
-                    Math.floor((performance.now() - started) / 1000),
-            );
-        const active = () => !disposed && remaining() > 0;
+        let disposed = false;
+        const active = () => !disposed && context.remaining() > 0;
         const opening = (event) => {
             if (!active()) event.preventDefault();
         };
@@ -85,18 +76,8 @@
               }, 0)
             : null;
         return {
-            tick() {
-                const seconds = remaining();
-                countdown.textContent =
-                    '剩余时间 ' +
-                    String(Math.floor(seconds / 60)).padStart(2, '0') +
-                    ':' +
-                    String(seconds % 60).padStart(2, '0');
-                if (!seconds && !expired) {
-                    expired = true;
-                    host.hidden = true;
-                    context.expired();
-                }
+            tick(seconds, text) {
+                countdown.textContent = '剩余时间 ' + text;
             },
             destroy() {
                 disposed = true;

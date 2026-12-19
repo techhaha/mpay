@@ -32,20 +32,63 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
 {
     private const PRODUCT = 'shouqianba_mall';
     private const ACTION = 'create_pre_order';
+    private const MIN_EXTENSION_VERSION = '1.3.1';
 
     protected array $paymentInfo = [
-        'code' => 'shouqianbamall', 'name' => '收钱吧小店免输入收款', 'version' => '1.1.0',
-        'pay_types' => ['alipay', 'wxpay'], 'prelogin' => true,
-        'description' => '需要收钱吧小店收款权限及授权码。网站与监听进程须使用 PHP 8.4+，并安装、启用与 PHP 环境匹配的 mpay_premium.so 扩展（MPAY Premium 1.3.0 或后续兼容版本）。无需图鉴或 GMP。小店编号在收钱吧商户后台的“微信小店”详情查看。',
+        'code' => 'shouqianbamall',
+        'name' => '收钱吧小店免输入收款',
+        'version' => '1.1.1',
+        'pay_types' => ['alipay', 'wxpay'],
+        'prelogin' => true,
+        'description' =>
+            "必须在收钱吧“微信小店”的金额收款表单中添加一个名为“备注”的多行文本字段并保存。请只保留这一项，付款时请勿修改自动填入的支付单号。\n" .
+            '需要小店收款权限及授权码。网站与监听进程须使用 PHP 8.4+，并安装、启用配套的 mpay_premium.so 扩展（MPAY Premium ' .
+            self::MIN_EXTENSION_VERSION . ' 或后续兼容版本）。无需图鉴或 GMP。',
         'config_schema' => [
-            ['type' => 'input', 'field' => 'license_code', 'title' => '授权码', 'value' => '', 'secret' => true,
-                'help' => '填写插件提供方签发的授权码。', 'validate' => ['string', 'max' => 8192]],
-            ['type' => 'input', 'field' => 'watcher_username', 'title' => '商户后台账号', 'validate' => ['require', 'string', 'max' => 128]],
-            ['type' => 'input', 'field' => 'watcher_password', 'title' => '商户后台密码', 'secret' => true, 'validate' => ['require', 'string', 'max' => 256]],
-            ['type' => 'input', 'field' => 'mall_sn', 'title' => '小店编号', 'validate' => ['require', 'string', 'max' => 128]],
+            [
+                'type' => 'input',
+                'field' => 'license_code',
+                'title' => '授权码',
+                'value' => '',
+                'secret' => true,
+                'validate' => ['string', 'max' => 8192],
+                'help' => '填写插件提供方签发的授权码。',
+            ],
+            [
+                'type' => 'input',
+                'field' => 'watcher_username',
+                'title' => '商户后台账号',
+                'validate' => ['require', 'string', 'max' => 128],
+            ],
+            [
+                'type' => 'input',
+                'field' => 'watcher_password',
+                'title' => '商户后台密码',
+                'secret' => true,
+                'validate' => ['require', 'string', 'max' => 256],
+            ],
+            [
+                'type' => 'input',
+                'field' => 'mall_sn',
+                'title' => '小店编号',
+                'help' => '在收钱吧商户后台的“微信小店”详情中查看，填写已添加“备注”字段的小店编号。',
+                'validate' => ['require', 'string', 'max' => 128],
+            ],
             ...ProxyConfigService::FIELDS,
-            ['type' => 'number', 'field' => 'receipt_valid_seconds', 'title' => '收款有效期（秒）', 'value' => 300, 'validate' => ['require', 'between' => [60, 1800]]],
-            ['type' => 'number', 'field' => 'receipt_watcher_query_interval_seconds', 'title' => '账号查询间隔（秒）', 'value' => 3, 'validate' => ['require', 'between' => [2, 300]]],
+            [
+                'type' => 'number',
+                'field' => 'receipt_valid_seconds',
+                'title' => '收款有效期（秒）',
+                'value' => 300,
+                'validate' => ['require', 'between' => [60, 1800]],
+            ],
+            [
+                'type' => 'number',
+                'field' => 'receipt_watcher_query_interval_seconds',
+                'title' => '账号查询间隔（秒）',
+                'value' => 3,
+                'validate' => ['require', 'between' => [2, 300]],
+            ],
         ],
     ];
 
@@ -89,8 +132,11 @@ final class ShouQianBaMallReceiptPayment extends BasePayment implements ReceiptC
         }
         if (!defined(Client::class . '::API_VERSION') || Client::API_VERSION !== 3
             || (extension_loaded('typephp_mpay_premium')
-                && version_compare((string) phpversion('typephp_mpay_premium'), '1.3.0', '<'))) {
-            throw new BusinessException('MPAY Premium SDK 版本不兼容，请更新 SDK', ApiResponseConstant::SERVICE_UNAVAILABLE);
+                && version_compare((string) phpversion('typephp_mpay_premium'), self::MIN_EXTENSION_VERSION, '<'))) {
+            throw new BusinessException(
+                '收钱吧小店需要 MPAY Premium ' . self::MIN_EXTENSION_VERSION . ' 或后续兼容版本（SDK API 3）',
+                ApiResponseConstant::SERVICE_UNAVAILABLE,
+            );
         }
         return $this->client = new Client($this->http, $this->cache);
     }

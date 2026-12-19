@@ -101,15 +101,7 @@ final class PaymentPluginFactoryService
         if ($plugin instanceof ReceiptCollectorInterface) {
             $plugin->isPreloginEnabled();
         }
-        return $this->definitions[$plugin::class] = new PluginDefinition(
-            $plugin->getCode(),
-            $plugin->getVersion(),
-            $plugin->getName(),
-            $plugin->getEnabledPayTypes(),
-            $plugin->getConfigSchema(),
-            $plugin::class,
-            $plugin->getDescription(),
-        );
+        return $this->definitions[$plugin::class] = PluginDefinition::fromPlugin($plugin);
     }
 
     /** 配置值在保存入口校验；执行时只为当前动作创建独立实例并注入原配置。 */

@@ -4,8 +4,6 @@
     const mount = function (host, order, params, context) {
         const instruction = params.instruction ?? 'scan';
         if (
-            !Number.isInteger(order.expires_at) ||
-            !Number.isInteger(order.server_time) ||
             !['scan', 'manual_remark'].includes(instruction) ||
             (instruction === 'manual_remark' &&
                 (typeof params.remark !== 'string' ||
@@ -81,8 +79,7 @@
             // 最终使用 img，保留移动端长按/保存图片的浏览器能力；不把付款内容作为 HTML。
             image.src = canvas.toDataURL('image/png');
         }
-        let disposed = false,
-            expired = false;
+        let disposed = false;
         const failed = () => {
             if (!disposed) context.error('二维码图片暂时无法读取，请重新读取订单或联系商户。');
         };
@@ -94,15 +91,7 @@
             remark.hidden = false;
             remark.querySelector('strong').textContent = params.remark;
         }
-        const started = performance.now();
-        const remaining = () =>
-            Math.max(
-                0,
-                order.expires_at -
-                    order.server_time -
-                    Math.floor((performance.now() - started) / 1000),
-            );
-        const active = () => !disposed && remaining() > 0;
+        const active = () => !disposed && context.remaining() > 0;
         const copy = async () => {
             if (!active()) return;
             const copied = await MpayClipboard.writeText(params.remark);
@@ -147,17 +136,8 @@
         };
         addressButton?.addEventListener('click', copyAddress);
         return {
-            tick() {
-                const seconds = remaining();
-                host.querySelector('.cashier-countdown strong').textContent =
-                    String(Math.floor(seconds / 60)).padStart(2, '0') +
-                    ':' +
-                    String(seconds % 60).padStart(2, '0');
-                if (seconds === 0 && !expired) {
-                    expired = true;
-                    host.hidden = true;
-                    context.expired();
-                }
+            tick(seconds, text) {
+                host.querySelector('.cashier-countdown strong').textContent = text;
             },
             destroy() {
                 disposed = true;

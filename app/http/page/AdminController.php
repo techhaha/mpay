@@ -13,7 +13,7 @@ use think\Config;
 use think\exception\HttpException;
 use think\Response;
 
-/** 后台模板只渲染身份、表单 token 和本机当天的日期默认值；交易事实由受保护同源 API 提供。 */
+/** 后台模板渲染身份、表单 token、项目资料和日期默认值，交易事实由受保护同源 API 提供。 */
 final class AdminController extends BaseAdminController
 {
     /** 后台独立入口不受公开首页开关影响；认证由目标页面负责，首次无配置时进入安装。 */
@@ -113,11 +113,12 @@ final class AdminController extends BaseAdminController
         ]);
     }
 
-    /** 系统设置页仅输出身份与 CSRF，当前值和版本由同源 API 提供。 */
-    public function settings(AdminSessionService $sessions): Response
+    /** 主程序版本随页面只读展示，各组可编辑设置及其修订号仍由同源 API 提供。 */
+    public function settings(AdminSessionService $sessions, Config $config): Response
     {
         return $this->pageView('admin/settings', [
             'title' => '系统设置 · MPAY',
+            'system_version' => $config->get('project.version'),
             'csrf_token' => $sessions->csrfToken(),
             'username' => $this->identity()['username'],
         ]);

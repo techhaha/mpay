@@ -3,8 +3,6 @@
     'use strict';
     MpayCashierPages.register('page', 'bankTransfer', function (host, order, params, context) {
         if (
-            !Number.isInteger(order.expires_at) ||
-            !Number.isInteger(order.server_time) ||
             typeof order.amount !== 'string' ||
             !order.amount ||
             typeof params.bank_name !== 'string' ||
@@ -37,11 +35,10 @@
             /([0-9]{4})(?=[0-9])/g,
             '$1 ',
         );
-        let disposed = false,
-            expired = false;
+        let disposed = false;
         const copy = async (event) => {
             const button = event.target.closest('[data-bank-copy]');
-            if (!button || !host.contains(button)) return;
+            if (!button || !host.contains(button) || !context.remaining()) return;
             const values = {
                 amount: order.amount,
                 card: params.card_number,
@@ -49,27 +46,12 @@
             };
             const text = values[button.dataset.bankCopy];
             const copied = await MpayClipboard.writeText(text);
-            if (!disposed) layui.layer.msg(copied ? '已复制' : '请长按或选中文字手动复制');
+            if (!disposed && context.remaining()) layui.layer.msg(copied ? '已复制' : '请长按或选中文字手动复制');
         };
         host.addEventListener('click', copy);
-        const started = performance.now();
         return {
-            tick() {
-                const seconds = Math.max(
-                    0,
-                    order.expires_at -
-                        order.server_time -
-                        Math.floor((performance.now() - started) / 1000),
-                );
-                host.querySelector('.cashier-countdown strong').textContent =
-                    String(Math.floor(seconds / 60)).padStart(2, '0') +
-                    ':' +
-                    String(seconds % 60).padStart(2, '0');
-                if (seconds === 0 && !expired) {
-                    expired = true;
-                    host.hidden = true;
-                    context.expired();
-                }
+            tick(seconds, text) {
+                host.querySelector('.cashier-countdown strong').textContent = text;
             },
             destroy() {
                 disposed = true;

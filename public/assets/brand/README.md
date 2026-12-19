@@ -17,6 +17,7 @@
 - wechat-pay-icon.png / wechat-pay-logo.png：来自 V2 的微信支付图形和完整标识，保留品牌色与路径形状。
 - cloudpay-icon.png / cloudpay-logo.png：本项目绘制的红色云形闪电与“云闪付”文字，非平台官方商标图稿。
 - bank-icon.png / bank-logo.png：本项目绘制的蓝色圆角银行卡及“银行卡”文字，非特定银行商标。
+- usdt-icon.png / usdt-logo.png：本项目绘制的绿色币种图形和 USDT 字标，用于标识 TRC20 收款。
 - payment-default.png：灰蓝通用收款符号，小图标和完整标识未配置时均使用这一张图片，不按编码猜测品牌。
 
 小图标宽 192px；完整标识高 96px，按原比例生成，不把横向字标缩进方形图标格。后台、收银台和首页的支付方式图片均使用 PNG。

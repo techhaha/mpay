@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace app\service\payment\receipt;
 
+use DateTimeImmutable;
 use InvalidArgumentException;
 use PDOException;
 use RuntimeException;
@@ -83,6 +84,7 @@ final class PayOrderCallbackService extends BaseService
             throw new BusinessException('来源入口参数无效', ApiResponseConstant::BAD_REQUEST);
         }
         // 定位来源后才开始记录回调。支付号使用原单快照，不依赖当前通道。
+        // 读取订单、等待配置锁之前固定接收时间，供定位、心跳和回调记录共用。
         $receivedAt = $this->clock->now();
         $pay = str_starts_with($identifier, 'P')
             ? $this->orders->find($identifier) ??
@@ -105,8 +107,8 @@ final class PayOrderCallbackService extends BaseService
         try {
             $context =
                 $pay === null
-                    ? $this->channelContext($channelId, $channel['api_config_id'])
-                    : $this->orderContext($pay);
+                    ? $this->channelContext($channelId, $channel['api_config_id'], $receivedAt)
+                    : $this->orderContext($pay, $receivedAt);
             $plugin = $this->plugins->initialize($context->pluginCode, $context->configuration);
             $input = [
                 'channel_id' => $channelId,
@@ -214,13 +216,15 @@ final class PayOrderCallbackService extends BaseService
         string $requestId,
     ): int {
         $receivedAt = $this->clock->now();
+        $received = $receivedAt->format('Y-m-d H:i:s');
+        $pluginCode = $plugin->getCode();
         $channelIds = array_unique(array_column($channels, 'channel_id'));
         $batchNotification = [
             'channel_id' => count($channelIds) === 1 ? reset($channelIds) : null,
-            'plugin_code' => $plugin->getCode(),
+            'plugin_code' => $pluginCode,
             'pay_no' => null,
             'request_id' => $requestId,
-            'received_at' => $receivedAt->format('Y-m-d H:i:s'),
+            'received_at' => $received,
         ];
         try {
             if (!array_is_list($records) || count($records) > 200) {
@@ -229,116 +233,15 @@ final class PayOrderCallbackService extends BaseService
             if ($records === []) {
                 return 0;
             }
-            $evidence = [];
-            $trades = [];
-            foreach ($records as $raw) {
-                $record = $this->records->validateRecord($raw);
-                $key = $record['event_key'];
-                if (
-                    isset($evidence[$key]) &&
-                    $evidence[$key]['payload_digest'] !== $record['payload_digest']
-                ) {
-                    throw new ReceiptCollectionException('protocol_error');
-                }
-                $evidence[$key] = $record;
-                if ($record['trade_no'] !== null) {
-                    $trades[] = $record['trade_no'];
-                }
-            }
-            $events = [];
-            $usedTrades = [];
-            // 已确认事件不可换绑。人工确认只有交易号时，允许同批原单按真实交易号补证。
-            $manual = [];
-            $consumed = $this->orders->consumedReceipts(
-                $plugin->getCode(), array_map('strval', array_keys($evidence)), $trades,
+            [$batch, $manual] = $this->prepareCollectedBatch($pluginCode, $orders, $records);
+            $results = $this->matchCollectedBatch(
+                $pluginCode,
+                $channels,
+                $orders,
+                array_values($batch),
+                $received,
             );
-            foreach ($consumed as $row) {
-                if ($row['event_key'] !== null) {
-                    $events[$row['event_key']] = $row['pay_no'];
-                }
-                $trade = $row['channel_trade_no'];
-                if ($trade === null) {
-                    continue;
-                }
-                if (
-                    $row['event_key'] === null &&
-                    (int) $row['confirmation_source'] === TradeConstant::CONFIRMATION_MANUAL &&
-                    isset($orders[$row['pay_no']])
-                ) {
-                    $manual[$trade] = $row['pay_no'];
-                } else {
-                    $usedTrades[$trade] = $row['pay_no'];
-                }
-            }
-            $batch = [];
-            foreach ($evidence as $record) {
-                $batch[] = [
-                    'record' => $record,
-                    'consumed_pay_no' =>
-                        $events[$record['event_key']] ??
-                        ($usedTrades[$record['trade_no'] ?? ''] ?? null),
-                ];
-            }
-            $results = [];
-            $notifiedChannels = [];
-            foreach ($channels as $channel) {
-                if (isset($notifiedChannels[$channel['channel_id']])) {
-                    continue;
-                }
-                $notifiedChannels[$channel['channel_id']] = true;
-                $instance = $this->plugins->initialize(
-                    $plugin->getCode(),
-                    $channel['configuration'],
-                );
-                // 候选直接复用本轮调度快照，不能按流水时间扩大到调度范围以外的旧单。
-                // 全部候选供插件检查跨通道歧义；context 仅定位当前通道，不传其他通道配置。
-                $items = $instance->notify(
-                    ['records' => $batch, 'orders' => $orders],
-                    [
-                        'channel_id' => $channel['channel_id'],
-                        'received_at' => $receivedAt->format('Y-m-d H:i:s'),
-                    ],
-                    null,
-                );
-                if (!array_is_list($items) || count($items) + count($results) > count($batch)) {
-                    throw new UnexpectedValueException('插件批量匹配结果无效');
-                }
-                foreach ($items as $item) {
-                    if (
-                        !$item instanceof PaymentConfirmation ||
-                        ($orders[$item->payNo]['channel_id'] ?? null) !== $channel['channel_id']
-                    ) {
-                        throw new UnexpectedValueException('采集通知返回当前通道以外的订单');
-                    }
-                    $results[] = $item;
-                }
-            }
-            // 按整批检查，避免同一真实交易号在不同通道各通过一次校验。
-            $texts = $this->results->validateBatch($results);
-            foreach ($results as $result) {
-                if ($result->eventKey === null) {
-                    throw new UnexpectedValueException('采集匹配结果必须包含本批真实流水');
-                }
-                $record = $evidence[$result->eventKey] ?? null;
-                $pay = $orders[$result->payNo] ?? null;
-                if (
-                    $pay === null ||
-                    $record === null ||
-                    !isset($channels[$pay['channel_revision_id']]) ||
-                    isset($events[$result->eventKey]) ||
-                    isset($usedTrades[$result->channelTradeNo ?? '']) ||
-                    (isset($manual[$result->channelTradeNo]) &&
-                        $manual[$result->channelTradeNo] !== $result->payNo) ||
-                    $result->payType !== $record['pay_type'] ||
-                    $result->receivedAmount !== $record['amount'] ||
-                    $result->paidAt !==
-                        ($record['paid_at'] ?? $receivedAt->format('Y-m-d H:i:s')) ||
-                    $result->channelTradeNo !== $record['trade_no'] ||
-                    $result->raw !== $record['raw']
-                ) {
-                    throw new UnexpectedValueException('插件返回批次外证据、已消费流水或重复订单');
-                }
-            }
+            $texts = $this->validateCollectedResults($results, $batch, $manual, $received);
         } catch (DbException | PDOException $error) {
             throw $error;
         } catch (Throwable $error) {
@@ -353,7 +256,7 @@ final class PayOrderCallbackService extends BaseService
                 $channel['channel_id'],
                 $channel['api_config_id'],
                 $channel['config_version'],
-                $plugin->getCode(),
+                $pluginCode,
                 $plugin->getVersion(),
                 $channel['receipt_scope_key'],
                 $pay['pay_type'],
@@ -376,6 +279,156 @@ final class PayOrderCallbackService extends BaseService
             }
         }
         return $matched;
+    }
+
+    /**
+     * 按事件键整理本批流水，批量读取已消费的事件和交易号。
+     * 仅在核心保留人工补证的归属，插件收到的仍是完整的流水列表。
+     *
+     * @return array{array<int|string,array{record:array,consumed_pay_no:?string}>,array<int|string,string>}
+     */
+    private function prepareCollectedBatch(string $pluginCode, array $orders, array $records): array
+    {
+        $evidence = [];
+        $trades = [];
+        foreach ($records as $raw) {
+            $record = $this->records->validateRecord($raw);
+            $key = $record['event_key'];
+            if (
+                isset($evidence[$key]) &&
+                $evidence[$key]['payload_digest'] !== $record['payload_digest']
+            ) {
+                throw new ReceiptCollectionException('protocol_error');
+            }
+            $evidence[$key] = $record;
+            if ($record['trade_no'] !== null) {
+                $trades[] = $record['trade_no'];
+            }
+        }
+        $events = [];
+        $usedTrades = [];
+        // 已确认事件不可换绑。人工确认只有交易号时，允许同批原单按真实交易号补证。
+        $manual = [];
+        $consumed = $this->orders->consumedReceipts(
+            $pluginCode,
+            array_map('strval', array_keys($evidence)),
+            $trades,
+        );
+        foreach ($consumed as $row) {
+            if ($row['event_key'] !== null) {
+                $events[$row['event_key']] = $row['pay_no'];
+            }
+            $trade = $row['channel_trade_no'];
+            if ($trade === null) {
+                continue;
+            }
+            if (
+                $row['event_key'] === null &&
+                (int) $row['confirmation_source'] === TradeConstant::CONFIRMATION_MANUAL &&
+                isset($orders[$row['pay_no']])
+            ) {
+                $manual[$trade] = $row['pay_no'];
+            } else {
+                $usedTrades[$trade] = $row['pay_no'];
+            }
+        }
+        $batch = [];
+        foreach ($evidence as $key => $record) {
+            $batch[$key] = [
+                'record' => $record,
+                'consumed_pay_no' => $events[$key] ?? $usedTrades[$record['trade_no'] ?? ''] ?? null,
+            ];
+        }
+        return [$batch, $manual];
+    }
+
+    /**
+     * 每个通道调用一次插件，传入全批候选检查跨通道歧义，只接受本通道的匹配项。
+     *
+     * @param list<array{record:array,consumed_pay_no:?string}> $batch
+     * @return list<PaymentConfirmation>
+     */
+    private function matchCollectedBatch(
+        string $pluginCode,
+        array $channels,
+        array $orders,
+        array $batch,
+        string $received,
+    ): array {
+        $results = [];
+        $notifiedChannels = [];
+        foreach ($channels as $channel) {
+            if (isset($notifiedChannels[$channel['channel_id']])) {
+                continue;
+            }
+            $notifiedChannels[$channel['channel_id']] = true;
+            $instance = $this->plugins->initialize($pluginCode, $channel['configuration']);
+            // 候选直接复用本轮调度快照，不能按流水时间扩大到调度范围以外的旧单。
+            // 全部候选供插件检查跨通道歧义；context 仅定位当前通道，不传其他通道配置。
+            $items = $instance->notify(
+                ['records' => $batch, 'orders' => $orders],
+                [
+                    'channel_id' => $channel['channel_id'],
+                    'received_at' => $received,
+                ],
+                null,
+            );
+            if (!array_is_list($items) || count($items) + count($results) > count($batch)) {
+                throw new UnexpectedValueException('插件批量匹配结果无效');
+            }
+            foreach ($items as $item) {
+                if (!$item instanceof PaymentConfirmation) {
+                    throw new UnexpectedValueException('采集匹配结果必须是 PaymentConfirmation');
+                }
+                $pay = $orders[$item->payNo] ?? null;
+                if (
+                    ($pay['channel_id'] ?? null) !== $channel['channel_id'] ||
+                    !isset($channels[$pay['channel_revision_id']])
+                ) {
+                    throw new UnexpectedValueException('采集通知返回当前通道以外的订单');
+                }
+                $results[] = $item;
+            }
+        }
+        return $results;
+    }
+
+    /**
+     * 合并各通道结果后统一查重并逐项核对原始证据，全部通过后才能开始第一笔确认。
+     *
+     * @param list<PaymentConfirmation> $results
+     * @param array<int|string,array{record:array,consumed_pay_no:?string}> $batch
+     * @param array<int|string,string> $manual 本批允许补证的交易号及其原支付单号
+     * @return array<string,string> 以支付单号索引的原文
+     */
+    private function validateCollectedResults(
+        array $results,
+        array $batch,
+        array $manual,
+        string $received,
+    ): array {
+        $texts = $this->results->validateBatch($results);
+        foreach ($results as $result) {
+            if ($result->eventKey === null) {
+                throw new UnexpectedValueException('采集匹配结果必须包含本批真实流水');
+            }
+            $item = $batch[$result->eventKey] ?? null;
+            $record = $item['record'] ?? null;
+            $trade = $result->channelTradeNo;
+            if (
+                $record === null ||
+                $item['consumed_pay_no'] !== null ||
+                ($trade !== null && isset($manual[$trade]) && $manual[$trade] !== $result->payNo) ||
+                $result->payType !== $record['pay_type'] ||
+                $result->receivedAmount !== $record['amount'] ||
+                $result->paidAt !== ($record['paid_at'] ?? $received) ||
+                $trade !== $record['trade_no'] ||
+                $result->raw !== $record['raw']
+            ) {
+                throw new UnexpectedValueException('插件返回批次外证据、已消费流水或重复订单');
+            }
+        }
+        return $texts;
     }
 
     /**
@@ -483,7 +536,7 @@ final class PayOrderCallbackService extends BaseService
     }
 
     /** 按原支付单快照装配通知；账号换 KEY、停用或通道换插件不改变旧单验签身份。 */
-    private function orderContext(PayOrder $pay): ChannelNotifyContext
+    private function orderContext(PayOrder $pay, DateTimeImmutable $receivedAt): ChannelNotifyContext
     {
         $snapshot = $this->revisions->forOrder($pay);
         $channel = $snapshot['channel'];
@@ -500,7 +553,7 @@ final class PayOrderCallbackService extends BaseService
             $pay['receipt_scope_key'],
             $payType,
             $snapshot['configuration'],
-            $this->clock->now(),
+            $receivedAt,
             $pay['pay_no'],
         );
     }
@@ -512,10 +565,12 @@ final class PayOrderCallbackService extends BaseService
     private function channelContext(
         string $channelId,
         string $configurationId,
+        DateTimeImmutable $receivedAt,
     ): ChannelNotifyContext {
         return $this->transaction(function () use (
             $channelId,
             $configurationId,
+            $receivedAt,
         ): ChannelNotifyContext {
             $configuration = $this->configurations->lock($configurationId);
             $channel = $this->channels->lock($channelId);
@@ -559,7 +614,7 @@ final class PayOrderCallbackService extends BaseService
                 $channel['receipt_scope_key'],
                 $payType,
                 $configuration['config_json'],
-                $this->clock->now(),
+                $receivedAt,
                 configurationCreatedAt: $configuration['created_at'],
             );
         });

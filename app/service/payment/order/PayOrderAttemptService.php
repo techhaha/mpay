@@ -233,8 +233,6 @@ final class PayOrderAttemptService
             ]),
         );
         // 订单先提交；识别金额及备注由插件 pay() 在自己的短事务内准备。
-        $this->bizOrders->attachAttempt($biz['biz_no'], $payNo);
-        return $this->payOrders->find($payNo) ??
-            throw new RuntimeException('已创建的支付单不可读取');
+        return $this->bizOrders->attachAttempt($biz, $payNo);
     }
 }

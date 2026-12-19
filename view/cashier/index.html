@@ -1,6 +1,6 @@
 {extend name="layouts/base" /}
 {block name="body_class"}cashier-body{/block}
-{block name="styles"}<link rel="stylesheet" href="/assets/css/cashier.css?v=20261028qrenv">{/block}
+{block name="styles"}<link rel="stylesheet" href="/assets/css/cashier.css?v=20261218usdt">{/block}
 {block name="content"}
 <section class="cashier-page" id="cashier" data-biz-no="{$biz_no|htmlspecialchars}" data-token="{$access_token|htmlspecialchars}">
     <header class="cashier-header"><img class="mpay-logo" src="/assets/brand/mpay-logo.svg" alt="MPAY 码支付" width="120" height="30"><span id="cashier-status" class="cashier-status">正在读取订单</span></header>
@@ -34,11 +34,12 @@
 <script src="/assets/qrcode-generator/qrcode.js"></script>
 <script src="/assets/qrcode-generator/qrcode_UTF8.js"></script>
 <script src="/assets/js/clipboard.js?v=20261028frontend"></script>
-<script src="/assets/js/cashier/pages.js?v=20261214"></script>
-<script src="/assets/js/cashier/pages/qrcode.js?v=20261214"></script>
-<script src="/assets/js/cashier/pages/dynamic.js?v=20261214"></script>
-<script src="/assets/js/cashier/pages/transfer.js?v=20261214"></script>
-<script src="/assets/js/cashier/pages/bank-transfer.js?v=20261214"></script>
-<script src="/assets/js/cashier/pages/jump.js?v=20261214"></script>
-<script src="/assets/js/cashier/cashier.js?v=20261214"></script>
+<script src="/assets/js/cashier/pages.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/qrcode.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/dynamic.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/transfer.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/bank-transfer.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/jump.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/pages/usdt-trc20.js?v=20261218pages"></script>
+<script src="/assets/js/cashier/cashier.js?v=20261218pages"></script>
 {/block}

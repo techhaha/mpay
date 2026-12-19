@@ -5,6 +5,7 @@ namespace app\service\payment\config;
 
 use app\common\base\BaseService;
 use app\common\constant\ApiResponseConstant;
+use app\common\validation\PluginConfigSchema;
 use app\common\validation\PluginConfigValidator;
 use app\exception\BusinessException;
 use app\model\payment\PaymentPluginConf;
@@ -54,8 +55,7 @@ final class PaymentPluginConfService extends BaseService
     ): array {
         $this->requireTransaction();
         $definition = $this->plugins->definition($code);
-        $settings = $this->validator->validate($definition->configSchema, $settings, true);
-        $this->validateAssets($definition, $settings);
+        $settings = $this->validateSettings($definition, $settings, true);
         $id = $this->configurations->create([
             'plugin_code' => $definition->code,
             'name' => $name,
@@ -112,8 +112,7 @@ final class PaymentPluginConfService extends BaseService
         if (!is_array($old)) {
             throw new RuntimeException('原配置正文无效');
         }
-        $settings = $this->validator->validate($definition->configSchema, $settings, true);
-        $this->validateAssets($definition, $settings);
+        $settings = $this->validateSettings($definition, $settings, true);
         $keys = [];
         $types = $definition->payTypes;
         sort($types, SORT_STRING);
@@ -164,8 +163,7 @@ final class PaymentPluginConfService extends BaseService
         $this->requireTransaction();
         $definition = $this->plugins->definition($configuration['plugin_code']);
         $now = date('Y-m-d H:i:s');
-        $this->validator->validate($definition->configSchema, $configuration['config_json']);
-        $this->validateAssets($definition, $configuration['config_json']);
+        $this->validateSettings($definition, $configuration['config_json']);
         $this->configurations->setEnabled($configuration['id'], true, $now);
         // 同事务的通道启用继续使用这份已锁定模型，无需重新查询配置。
         $configuration['enabled'] = 1;
@@ -200,13 +198,21 @@ final class PaymentPluginConfService extends BaseService
         }
     }
 
+    /** 创建和保存可补默认值，启用按原配置校验，不初始化运行环境。 */
+    private function validateSettings(PluginDefinition $definition, array $settings, bool $applyDefaults = false): array
+    {
+        $settings = $this->validator->validate($definition->configSchema, $settings, $applyDefaults);
+        $this->validateAssets($definition, $settings);
+        return $settings;
+    }
+
     /** 当前条件下使用的上传项须引用已登记资产；隐藏项保留配置值，不读取文件。 */
     private function validateAssets(PluginDefinition $definition, array $settings): void
     {
         foreach ($definition->configSchema as $field) {
             if (
                 $field['type'] === 'upload' &&
-                PluginConfigValidator::isVisible($field, $settings) &&
+                PluginConfigSchema::isVisible($field, $settings) &&
                 ($settings[$field['field']] ?? '') !== ''
             ) {
                 $this->files->publicImagePath($settings[$field['field']]);

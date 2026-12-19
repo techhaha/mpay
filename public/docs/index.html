@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="description" content="MPAY 本地易支付 V1 接口文档：页面下单、API 下单、通知验签、查单和退款。">
-    <meta name="mpay-doc-source-sha256" content="7ffb08b3a92caba107516c524009e17b167d6a52c49763e4dff995046f1d1c75">
+    <meta name="mpay-doc-source-sha256" content="b27c09670edb72a37739f4730bdec3e1e3847be55d1106667aedf577fdb70c2e">
     <title>易支付 V1 接口文档 · MPAY</title>
     <link rel="icon" href="/favicon.ico">
     <link rel="stylesheet" href="/assets/layui/css/layui.css">
@@ -367,6 +367,11 @@ echo $result[&#39;payurl&#39;];</code></pre></div>
 <td>bank</td>
 <td>银行卡转账</td>
 <td>应用有可用银行卡通道；按收银台金额转账，由银行公众号监听确认</td>
+</tr>
+<tr>
+<td>usdt</td>
+<td>USDT（TRC20）</td>
+<td>下单和商户通知的 money 均为人民币原价。请按收银台指定的 TRON 主网地址和 USDT 数量转账。</td>
 </tr>
 </tbody></table>
 </div><p><code>mapi.php</code> 的 <code>device</code> 接受下表值，缺省或空串为 <code>pc</code>；<code>submit.php</code> 按付款浏览器识别环境，不使用传入值覆盖识别结果。</p>
